@@ -1246,3 +1246,91 @@ pub fn lower_native16(ll: &str) -> R<String> {
     }
     Ok(text)
 }
+
+// ------------------------------------------------------------------------------------------------
+// Wave-size repair for fixed-Wave64 GPUs (e.g. AMD Polaris / GCN, RX 580)
+// ------------------------------------------------------------------------------------------------
+
+const WAVE_SENSITIVE_TOKENS: [&str; 34] = [
+    "waveGetLaneIndex",
+    "waveGetLaneCount",
+    "waveActiveAllTrue",
+    "waveActiveAnyTrue",
+    "waveActiveBallot",
+    "waveActiveCountBits",
+    "waveActiveMax",
+    "waveActiveMin",
+    "waveActiveProduct",
+    "waveActiveSum",
+    "waveAll",
+    "waveAny",
+    "waveReadLaneAt",
+    "waveReadLaneFirst",
+    "wavePrefix",
+    "waveIsFirstLane",
+    "waveMatch",
+    "waveMultiPrefix",
+    "WaveReadLane",
+    "WaveGetLane",
+    "QuadReadLaneAt",
+    "QuadReadAcrossX",
+    "QuadReadAcrossY",
+    "QuadReadAcrossDiagonal",
+    "quadReadLane",
+    "quadAny",
+    "quadAll",
+    "quadReadAcross",
+    "Derivatives",
+    "derivFine",
+    "derivCoarse",
+    "ddx",
+    "ddy",
+    "fwidth",
+];
+
+/// Rewrites `[WaveSize(N)]` entry-point metadata (`i32 11, !<node>` -> `!<node> = !{i32 <N>}`) to
+/// `target_wave` when `N < target_wave` and the shader references no wave-, quad-, or derivative-sensitive
+/// intrinsics. Matches `converter/wavefix.cpp` byte for byte. Returns `Ok(None)` if no rewrite is needed.
+pub fn repair_wave_size(ll: &str, target_wave: u32) -> R<Option<String>> {
+    let mut node = None;
+    let mut pos = 0;
+    while let Some(rel) = ll[pos..].find("i32 11, !") {
+        let start = pos + rel + 9;
+        let len = ll[start..].bytes().take_while(|b| b.is_ascii_digit()).count();
+        if len > 0 {
+            node = Some(&ll[start..start + len]);
+            break;
+        }
+        pos = start;
+    }
+    let Some(node) = node else { return Ok(None) };
+
+    let prefix = format!("!{node} = !{{i32 ");
+    let Some(dpos) = ll.find(&prefix) else { return Ok(None) };
+    let vstart = dpos + prefix.len();
+    let vlen = ll[vstart..].bytes().take_while(|b| b.is_ascii_digit()).count();
+    if vlen == 0 {
+        return Ok(None);
+    }
+    let declared: u32 = ll[vstart..vstart + vlen].parse().map_err(|_| ConvertError("bad wave size".into()))?;
+    if declared == 0 || declared >= target_wave {
+        return Ok(None);
+    }
+
+    for tok in WAVE_SENSITIVE_TOKENS {
+        if ll.contains(tok) {
+            bail!("wave-sensitive intrinsic: {tok} (declared wave {declared})");
+        }
+    }
+
+    let old_decl = format!("!{node} = !{{i32 {declared}}}");
+    let new_decl = format!("!{node} = !{{i32 {target_wave}}}");
+    let Some(rpos) = ll.find(&old_decl) else {
+        bail!("could not locate {old_decl}");
+    };
+    let mut out = String::with_capacity(ll.len() + 4);
+    out.push_str(&ll[..rpos]);
+    out.push_str(&new_decl);
+    out.push_str(&ll[rpos + old_decl.len()..]);
+    Ok(Some(out))
+}

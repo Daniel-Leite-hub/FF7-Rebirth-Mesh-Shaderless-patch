@@ -3,13 +3,15 @@
 //!
 //!   meshemu-conv [convert] <dump dir> <cache dir>     convert.py's job: every dumped <ms>_<ps>.pair
 //!   meshemu-conv --lower16 <in.dxil> <out.dxil>        convert.py --lower16
-//!   meshemu-conv precache <game dir> <out dir> [--lower16] [--jobs N]
+//!   meshemu-conv --wave64 <in.dxil> <out.dxil>         rewrite safe WaveSize(32) shaders to WaveSize(64)
+//!   meshemu-conv precache <game dir> <out dir> [--lower16] [--wave64] [--jobs N]
 //!       converts every mesh shader in the game's pak ahead of time, before the game ever creates its
 //!       pipelines. VS-mode outputs do not depend on the pixel shader, so they are stored per mesh shader:
 //!       <out>/<ms>.cs10.dxil, <ms>.vs10.dxil (written last), <ms>.meta10. A mesh shader that needs the
 //!       per-pair fallback gets <ms>.blocked (the reason) and is left to `convert` once the game uses it.
 //!       --lower16 also writes <out>/lower16/<id>.dxil for every other shader that needs native 16-bit
-//!       ops. <out>/stamp.txt (pak size and time, converter build) skips the whole scan when unchanged.
+//!       ops, and --wave64 writes <out>/wave64/<id>.dxil for every safe WaveSize(32) shader.
+//!       <out>/stamp.txt (pak size and time, converter build) skips the whole scan when unchanged.
 
 mod dxc;
 mod ir;
@@ -168,15 +170,31 @@ fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// --lower16 (convert.py --lower16)
+// --lower16 (convert.py --lower16) & --wave64 (wavefix)
 // ------------------------------------------------------------------------------------------------
 
-fn lower16(dxc: &Dxc, container: &[u8], dst: &Path) -> ir::R<()> {
-    let ll = ir::lower_native16(&disassemble(dxc, container)?)?;
+fn lower16(dxc: &Dxc, container: &[u8], dst: &Path, target_wave: Option<u32>) -> ir::R<()> {
+    let mut ll = ir::lower_native16(&disassemble(dxc, container)?)?;
+    if let Some(w) = target_wave {
+        if let Some(wll) = ir::repair_wave_size(&ll, w)? {
+            ll = wll;
+        }
+    }
     write(&with_ext(dst, ".ll"), &ll)?;
     let tmp = with_ext(dst, ".tmp");
     write(&tmp, assemble(dxc, &ll)?)?;
     fs::rename(&tmp, dst).map_err(err)
+}
+
+fn wave64(dxc: &Dxc, container: &[u8], dst: &Path, target_wave: u32) -> ir::R<bool> {
+    let ll = disassemble(dxc, container)?;
+    let Some(new_ll) = ir::repair_wave_size(&ll, target_wave)? else {
+        return Ok(false);
+    };
+    let tmp = with_ext(dst, ".tmp");
+    write(&tmp, assemble(dxc, &new_ll)?)?;
+    fs::rename(&tmp, dst).map_err(err)?;
+    Ok(true)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -229,6 +247,7 @@ fn file_stamp(p: &Path) -> String {
 enum Job {
     Mesh(String, Vec<u8>),
     Lower16(String, Vec<u8>),
+    Wave64(String, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -237,25 +256,29 @@ struct Stats {
     blocked: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     lowered: usize,
+    wave_repaired: usize,
+    wave_blocked: usize,
 }
 
-fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Result<(), String> {
+fn precache_main(game: &Path, out: &Path, want_lower16: bool, want_wave64: bool, jobs: usize) -> Result<(), String> {
     let t0 = Instant::now();
     let root = pak::find_game_root(game).ok_or_else(|| format!("no {} above {}", pak::PAK, game.display()))?;
     fs::create_dir_all(out.join("lower16")).map_err(|e| e.to_string())?;
-    let tool = format!("meshemu-conv {} abi10 exe {}", env!("CARGO_PKG_VERSION"),
-                       std::env::current_exe().map_or("?".into(), |p| file_stamp(&p)));
-    let stamp = format!("{tool}\npak {}\nlower16 {want_lower16}\n", file_stamp(&root.join(pak::PAK)));
+    fs::create_dir_all(out.join("wave64")).map_err(|e| e.to_string())?;
+    let abi_prefix = format!("meshemu-conv {} abi10", env!("CARGO_PKG_VERSION"));
+    let tool = format!("{abi_prefix} exe {}", std::env::current_exe().map_or("?".into(), |p| file_stamp(&p)));
+    let stamp = format!("{tool}\npak {}\nlower16 {want_lower16}\nwave64 {want_wave64}\n",
+                        file_stamp(&root.join(pak::PAK)));
     let stamp_path = out.join("stamp.txt");
     let old = fs::read_to_string(&stamp_path).unwrap_or_default();
     if old == stamp {
         println!("precache up to date");
         return Ok(());
     }
-    if old.lines().next() != Some(tool.as_str()) {
-        // A different converter build: its outputs may differ, so start over.
+    if !old.is_empty() && !old.starts_with(&abi_prefix) {
+        // A different ABI / converter version: its outputs may differ, so start over.
         let mut removed = 0;
-        for dir in [out.to_path_buf(), out.join("lower16")] {
+        for dir in [out.to_path_buf(), out.join("lower16"), out.join("wave64")] {
             for e in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
                 if e.path().is_file() && fs::remove_file(e.path()).is_ok() {
                     removed += 1;
@@ -284,8 +307,17 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
                 todo.push(Job::Mesh(id, c));
             }
         } else if want_lower16 && flags & pak::NEEDS_NATIVE16 != 0 {
-            if !out.join("lower16").join(format!("{id}.dxil")).exists() {
+            let ldir = out.join("lower16");
+            if !ldir.join(format!("{id}.dxil")).exists() && !ldir.join(format!("{id}.blocked")).exists() {
                 todo.push(Job::Lower16(id, c));
+            }
+        } else if want_wave64 {
+            let min_w = pak::declared_min_wave(&c);
+            if min_w > 0 && min_w < 64 {
+                let wdir = out.join("wave64");
+                if !wdir.join(format!("{id}.dxil")).exists() && !wdir.join(format!("{id}.blocked")).exists() {
+                    todo.push(Job::Wave64(id, c));
+                }
             }
         }
     }
@@ -297,6 +329,7 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
     let stats = Mutex::new(Stats::default());
     let total = todo.len();
     let load_err = Mutex::new(None);
+    let wave_opt = want_wave64.then_some(64u32);
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1).min(total.max(1)) {
             s.spawn(|| {
@@ -327,11 +360,29 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
                             }
                         }
                         Job::Lower16(id, c) => {
-                            let r = guarded(|| lower16(&dxc, c, &out.join("lower16").join(format!("{id}.dxil"))));
+                            let ldir = out.join("lower16");
+                            let r = guarded(|| lower16(&dxc, c, &ldir.join(format!("{id}.dxil")), wave_opt));
                             let mut st = stats.lock().unwrap();
                             match r {
                                 Ok(()) => st.lowered += 1,
-                                Err(e) => st.failed.push((format!("lower16 {id}"), e.0)),
+                                Err(e) => {
+                                    let _ = fs::write(ldir.join(format!("{id}.blocked")), format!("{e}\n"));
+                                    st.failed.push((format!("lower16 {id}"), e.0));
+                                }
+                            }
+                        }
+                        Job::Wave64(id, c) => {
+                            let wdir = out.join("wave64");
+                            let r = guarded(|| wave64(&dxc, c, &wdir.join(format!("{id}.dxil")), 64));
+                            let mut st = stats.lock().unwrap();
+                            match r {
+                                Ok(true) => st.wave_repaired += 1,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    let _ = fs::write(wdir.join(format!("{id}.blocked")), format!("{e}\n"));
+                                    st.wave_blocked += 1;
+                                    st.failed.push((format!("wave64 {id}"), e.0));
+                                }
                             }
                         }
                     }
@@ -357,8 +408,9 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, jobs: usize) -> Re
     for (id, e) in &st.failed {
         println!("FAIL {id}: {}", e.lines().next().unwrap_or(""));
     }
-    println!("precache: {} VS mode, {} per-pair, {} lowered 16-bit, {} failed, {:.1} s",
-             st.vs_mode, st.blocked.len(), st.lowered, st.failed.len(), t0.elapsed().as_secs_f64());
+    println!("precache: {} VS mode, {} per-pair, {} lowered 16-bit, {} wave64 repaired ({} wave-sensitive), {} failed, {:.1} s",
+             st.vs_mode, st.blocked.len(), st.lowered, st.wave_repaired, st.wave_blocked, st.failed.len(),
+             t0.elapsed().as_secs_f64());
     // A failed shader may succeed with a later converter, which changes the stamp anyway.
     fs::write(&stamp_path, stamp).map_err(|e| e.to_string())?;
     Ok(())
@@ -383,12 +435,12 @@ fn extract_main(game: &Path, out: &Path, ids: &[&str]) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: meshemu-conv [convert] <dump> <cache> | --lower16 <in> <out> | \
-                 precache <game dir> <out dir> [--lower16] [--jobs N]";
+                 --wave64 <in> <out> | precache <game dir> <out dir> [--lower16] [--wave64] [--jobs N]";
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--lower16", src, dst] => {
             let name = Path::new(src).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
             let r = Dxc::load(&exe_dir()).map_err(ConvertError)
-                .and_then(|dxc| guarded(|| lower16(&dxc, &read(Path::new(src))?, Path::new(dst))));
+                .and_then(|dxc| guarded(|| lower16(&dxc, &read(Path::new(src))?, Path::new(dst), None)));
             match r {
                 Ok(()) => {
                     println!("lowered {name}");
@@ -400,14 +452,35 @@ fn main() {
                 }
             }
         }
+        ["--wave64", src, dst] => {
+            let name = Path::new(src).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let r = Dxc::load(&exe_dir()).map_err(ConvertError)
+                .and_then(|dxc| guarded(|| wave64(&dxc, &read(Path::new(src))?, Path::new(dst), 64)));
+            match r {
+                Ok(true) => {
+                    println!("repaired wave64 {name}");
+                    Ok(())
+                }
+                Ok(false) => {
+                    println!("no wave64 repair needed {name}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    println!("FAIL wave64 {name}: {e}");
+                    std::process::exit(3);
+                }
+            }
+        }
         ["precache", game, out, rest @ ..] => {
             let mut lower16 = false;
+            let mut wave64 = false;
             let mut jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut it = rest.iter();
             let mut bad = false;
             while let Some(a) = it.next() {
                 match *a {
                     "--lower16" => lower16 = true,
+                    "--wave64" => wave64 = true,
                     "--jobs" => match it.next().and_then(|n| n.parse().ok()) {
                         Some(n) => jobs = n,
                         None => bad = true,
@@ -415,7 +488,7 @@ fn main() {
                     _ => bad = true,
                 }
             }
-            if bad { Err(usage.to_string()) } else { precache_main(Path::new(game), Path::new(out), lower16, jobs) }
+            if bad { Err(usage.to_string()) } else { precache_main(Path::new(game), Path::new(out), lower16, wave64, jobs) }
         }
         ["extract", game, out, ids @ ..] => extract_main(Path::new(game), Path::new(out), ids),
         ["convert", dump, cache] | [dump, cache] => convert_main(Path::new(dump), Path::new(cache)),

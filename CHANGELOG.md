@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.1-beta-rx580.2 (2026-12-23): estabilidade em cutscenes, precache Wave64 e cache em RAM
+
+- **Precache completo de shaders `WaveSize(32)` → `WaveSize(64)` (`conv/` → `meshemu-conv.exe`):**
+  - Adicionado `--wave64` nativo em Rust ao `meshemu-conv.exe` (`meshemu-conv --wave64 <in> <out>` e `meshemu-conv precache ... --wave64`), inspecionando diretamente o `MinimumExpectedWaveLaneCount` no chunk `PSV0` do container DXIL sem desmontar shaders desnecessários e aplicando a mesma validação de 34 intrínsecos sensíveis a wave/quad/derivadas (saída 10/10 idêntica byte a byte ao `wavefix.exe`).
+  - O `precache` agora converte antecipadamente **todos os 64 shaders `WaveSize(32)`** do `pakchunk0-WindowsNoEditor.pak` (`precache\wave64\`, 0 wave-sensíveis, ~4 s para os 64 shaders), eliminando completamente os congelamentos síncronos de ~12 segundos que ocorriam durante cutscenes e novas áreas quando um shader Wave32 inédito era encontrado pela primeira vez.
+  - Preserva o cache `precache\` existente quando o formato ABI (`abi10`) não mudou, convertendo apenas os novos alvos (`--wave64`) e gravando marcadores negativos (`.blocked`) para shaders não conversíveis.
+- **Cache em RAM com substituição proativa e integração com `ID3D12PipelineLibrary` (`proxy/proxy.cpp`):**
+  - Todos os shaders reparados (`precache\lower16`, `cache\lower16`, `precache\wave64`, `cache\wave64`) e marcadores `.blocked` são indexados em RAM na inicialização (e atualizados após o `precache`).
+  - `Hk_CreateGraphicsPipelineState`, `Hk_CreateComputePipelineState`, `Hk_CreatePipelineState` e os novos hooks `ID3D12PipelineLibrary::LoadGraphicsPipeline` / `LoadComputePipeline` / `LoadPipeline` substituem o bytecode em memória **antes** de chamar o driver AMD, evitando rejeições de PSO, leituras repetidas em disco e permitindo que o cache de PSOs da própria Unreal Engine armazene os pipelines já corrigidos.
+  - Inspeção rápida de `PSV0` em memória (`NeedsWaveRepair`) garante que o reparo de wave só seja tentado em shaders que realmente declaram `WaveSize < WaveLaneCountMin`.
+- **Remoção do `D3D12CreateDevice` secundário no `wavefix.exe` (`converter/wavefix.cpp`):**
+  - `wavefix fix <in> <out> [target_wave]` agora aceita a largura da wave diretamente por argumento (passada pelo proxy a partir de `g_waveMin`) e grava via arquivo temporário atômico, evitando criar um segundo dispositivo D3D12 no driver durante a execução do jogo.
+- **Melhorias de estabilidade D3D12 e redução de I/O (adaptadas de `FF7RebirthLegacyGPUCompat`, licença MIT):**
+  - **Barreira `Close() -> COMMON`:** `ID3D12GraphicsCommandList::Close` agora é interceptado e retorna `g_emu.scratch` para `D3D12_RESOURCE_STATE_COMMON` ao fechar listas `DIRECT`, eliminando inconsistências de estado entre múltiplas command lists gravadas em paralelo pela UE4.
+  - **Rastreamento de `SetDescriptorHeaps` e `SetProtectedResourceSession`:** invalida root descriptor tables antigas ao trocar descriptor heaps, evitando replay de handles obsoletos no passe de compute.
+  - **Retenção de bindings de compute (`BindEmuCompute`):** mantém a root signature e argumentos compute da emulação entre chamadas consecutivas na mesma lista `DIRECT`, reenviando apenas os parâmetros gráficos alterados (`gfxDirty`) e restaurando o estado compute do jogo somente antes de comandos compute reais ou `Close`.
+  - **Skip-token PSO seguro e descarte de VRS:** pipelines não-mesh rejeitados pelo hardware após todos os reparos (como os 7 `ReflectionEnvironmentCS` que usam aritmética `half` nativa) recebem um PSO dummy válido cujos draws/dispatches são descartados com segurança em vez de retornar `nullptr` para a UE4; chamadas `RSSetShadingRate` / `RSSetShadingRateImage` são ignoradas quando `VRS tier == 0`.
+  - **Redução de I/O em disco:** `DumpMeshPipeline` e `BuildEmu` consultam o índice de `precache\` em RAM (sem escritas redundantes em `dump\` no caminho normal) e `Log()` agrupa `fflush` em janelas de 5 s para não competir com o DirectStorage.
+
 ## v0.3.1-beta-rx580.1 (2026-12-19): fork para AMD Polaris / GCN (RX 580)
 
 - **Suporte a DirectX 12 Feature Level `12_0` (`proxy/proxy.cpp`):**

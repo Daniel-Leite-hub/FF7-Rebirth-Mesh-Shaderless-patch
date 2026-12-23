@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include "nullvs.h"
+#include "emptycs.h"
 
 // ---------------------------------------------------------------------------------------------
 // Export forwarding
@@ -55,6 +58,8 @@ static PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE g_realSerializeRs;
 static std::wstring g_dir;  // <dll dir>\meshemu\  .
 static FILE* g_log;
 static std::mutex g_logMu;
+static ULONGLONG g_lastFlushTick = 0;
+static int g_logLines = 0;
 
 static void Log(const char* fmt, ...) {
     if (!g_log) return;
@@ -62,12 +67,20 @@ static void Log(const char* fmt, ...) {
     SYSTEMTIME t;
     GetLocalTime(&t);
     fprintf(g_log, "%02d:%02d:%02d.%03d [%5lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentThreadId());
+    char msg[2048];
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+    fputs(msg, g_log);
     fputc('\n', g_log);
-    fflush(g_log);
+    ULONGLONG now = GetTickCount64();
+    bool urgent = (++g_logLines <= 120) || (now - g_lastFlushTick >= 5000) ||
+                  strstr(msg, "failed") || strstr(msg, "FAILED") || strstr(msg, "WARNING") || strstr(msg, "timed out");
+    if (urgent) {
+        fflush(g_log);
+        g_lastFlushTick = now;
+    }
 }
 
 // Log the first `limit` occurrences of a message keyed by a static counter.
@@ -171,15 +184,14 @@ enum ClSlot {
     kClReset = 10,
     kClClearState = 11,
     kClDrawInstanced = 12,
+    kClDrawIndexedInstanced = 13,
     kClDispatch = 14,
     kClCopyBufferRegion = 15,
-    kClEndQuery = 53,
-    kClResolveQueryData = 54,
-    kClDrawIndexedInstanced = 13,
     kClIASetPrimitiveTopology = 20,
-    kClIASetIndexBuffer = 43,
-    kClResourceBarrier = 26,
     kClSetPipelineState = 25,
+    kClResourceBarrier = 26,
+    kClExecuteBundle = 27,
+    kClSetDescriptorHeaps = 28,
     kClSetComputeRootSignature = 29,
     kClSetGraphicsRootSignature = 30,
     kClSetComputeRootDescriptorTable = 31,
@@ -194,20 +206,36 @@ enum ClSlot {
     kClSetGraphicsRootSrv = 40,
     kClSetComputeRootUav = 41,
     kClSetGraphicsRootUav = 42,
+    kClIASetIndexBuffer = 43,
+    kClEndQuery = 53,
+    kClResolveQueryData = 54,
     kClExecuteIndirect = 59,
+    kClSetProtectedResourceSession = 67,
+    kClInitializeMetaCommand = 70,
+    kClExecuteMetaCommand = 71,
+    kClDispatchRays = 76,
+    kClRSSetShadingRate = 77,
+    kClRSSetShadingRateImage = 78,
     kClDispatchMesh = 79,
 };
 enum { kAllocReset = 8 };
-enum { kLibStorePipeline = 8, kLibLoadPipeline = 13 };
+enum {
+    kLibStorePipeline = 8,
+    kLibLoadGraphicsPipeline = 9,
+    kLibLoadComputePipeline = 10,
+    kLibLoadPipeline = 13,
+};
 
 static SlotTab t_devCreateGraphicsPipelineState, t_devCreateComputePipelineState;
 static SlotTab t_devCreateCommandAllocator, t_devCreateCommandList, t_devCheckFeatureSupport,
     t_devCreateRootSignature, t_devCreateCommandSignature, t_devCreatePipelineLibrary, t_devCreatePipelineState,
     t_devCreateCommandList1;
-static SlotTab t_clClose, t_clReset, t_clClearState, t_clSetPipelineState, t_clSetComputeRootSignature,
-    t_clSetGraphicsRootSignature, t_clSetRoot[12], t_clExecuteIndirect, t_clDispatchMesh, t_clIASetPrimitiveTopology,
-    t_clIASetIndexBuffer;
-static SlotTab t_allocReset, t_libStorePipeline, t_libLoadPipeline;
+static SlotTab t_clClose, t_clReset, t_clClearState, t_clDrawInstanced, t_clDrawIndexedInstanced, t_clDispatch,
+    t_clSetPipelineState, t_clExecuteBundle, t_clSetDescriptorHeaps, t_clSetComputeRootSignature,
+    t_clSetGraphicsRootSignature, t_clSetRoot[12], t_clExecuteIndirect, t_clSetProtectedResourceSession,
+    t_clInitializeMetaCommand, t_clExecuteMetaCommand, t_clDispatchRays, t_clRSSetShadingRate,
+    t_clRSSetShadingRateImage, t_clDispatchMesh, t_clIASetPrimitiveTopology, t_clIASetIndexBuffer;
+static SlotTab t_allocReset, t_libStorePipeline, t_libLoadGraphicsPipeline, t_libLoadComputePipeline, t_libLoadPipeline;
 
 // ---------------------------------------------------------------------------------------------
 // Root signatures
@@ -601,15 +629,121 @@ static void RunConverter() {
         Log("converter finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
 }
 
-// --- Native 16-bit lowering for the game's own shaders -------------------------------------------
-// GPUs without Native16BitShaderOps (e.g. Pascal) reject pipelines whose shaders use 16-bit types. The game's
-// use is limited to 16-bit-float typed loads, which convert.py --lower16 rewrites as 32-bit loads. Lowered
-// shaders are cached in cache\lower16\<id>.dxil.
+// --- In-memory replacement cache & capability flags --------------------------------------------
+// Preloads repaired shaders (precache\lower16, cache\lower16, precache\wave64, cache\wave64) and
+// negative (.blocked) markers into RAM so PSO creation and ID3D12PipelineLibrary loads swap bytecode
+// proactively without driver rejection or runtime disk I/O (adapted from FF7RebirthLegacyGPUCompat, MIT).
 
 static UINT64 ShaderFeatureFlags(const D3D12_SHADER_BYTECODE& bc);
+static UINT32 ShaderDeclaredMinWave(const D3D12_SHADER_BYTECODE& bc);
 
 constexpr UINT64 kNeedsNative16 = 0x40000;  // D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
 static std::atomic<int> g_native16{-1};       // device support (-1 unknown)
+static std::atomic<UINT> g_waveMin{0};        // device minimum wave lane count (64 on Polaris/GCN)
+static std::atomic<int> g_vrsTier{-1};        // device VariableShadingRateTier (0 on Polaris/GCN)
+
+using ShaderBlobPtr = std::shared_ptr<const std::vector<char>>;
+static std::shared_mutex g_shaderCacheMu;
+static std::unordered_map<std::string, ShaderBlobPtr> g_repl;
+static std::unordered_set<std::string> g_replBlocked;
+static std::unordered_set<std::string> g_precachedMs;
+
+static std::string NarrowAscii(const wchar_t* ws) {
+    std::string s;
+    for (; *ws; ++ws) s += (*ws < 128) ? (char)*ws : '?';
+    return s;
+}
+
+static void LoadShaderCaches() {
+    std::unordered_map<std::string, ShaderBlobPtr> newRepl;
+    std::unordered_set<std::string> newBlocked;
+    std::unordered_set<std::string> newPrecachedMs;
+
+    auto scanReplDir = [&](const std::wstring& dir) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::string fn = NarrowAscii(fd.cFileName);
+            if (fn.size() == 32 + 5 && fn.compare(32, 5, ".dxil") == 0) {
+                std::string id = fn.substr(0, 32);
+                if (newRepl.count(id)) continue;
+                std::vector<char> bytes;
+                if (ReadFileBytes(dir + L"\\" + fd.cFileName, bytes) && !bytes.empty())
+                    newRepl.emplace(std::move(id), std::make_shared<const std::vector<char>>(std::move(bytes)));
+            } else if (fn.size() == 32 + 8 && fn.compare(32, 8, ".blocked") == 0) {
+                newBlocked.insert(fn.substr(0, 32));
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    };
+
+    scanReplDir(g_dir + L"cache\\lower16");
+    scanReplDir(g_dir + L"precache\\lower16");
+    scanReplDir(g_dir + L"cache\\wave64");
+    scanReplDir(g_dir + L"precache\\wave64");
+
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((g_dir + L"precache\\*.vs10.dxil").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::string fn = NarrowAscii(fd.cFileName);
+                if (fn.size() == 32 + 10 && fn.compare(32, 10, ".vs10.dxil") == 0)
+                    newPrecachedMs.insert(fn.substr(0, 32));
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+
+    size_t totalRepl = 0, totalBlocked = 0, totalMs = 0;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_shaderCacheMu);
+        for (auto& kv : newRepl) g_repl.emplace(kv.first, std::move(kv.second));
+        for (auto& id : newBlocked)
+            if (!g_repl.count(id)) g_replBlocked.insert(id);
+        for (auto& ms : newPrecachedMs) g_precachedMs.insert(ms);
+        totalRepl = g_repl.size();
+        totalBlocked = g_replBlocked.size();
+        totalMs = g_precachedMs.size();
+    }
+    Log("shader RAM cache indexed: %zu repaired shaders, %zu blocked markers, %zu precached mesh shaders",
+        totalRepl, totalBlocked, totalMs);
+}
+
+static ShaderBlobPtr FindReplacement(const D3D12_SHADER_BYTECODE* bc) {
+    if (!bc || !bc->pShaderBytecode || bc->BytecodeLength < 20) return nullptr;
+    std::string id = ShaderId(*bc);
+    std::shared_lock<std::shared_mutex> lk(g_shaderCacheMu);
+    auto it = g_repl.find(id);
+    return it == g_repl.end() ? nullptr : it->second;
+}
+
+static bool IsBlockedReplacement(const std::string& id) {
+    std::shared_lock<std::shared_mutex> lk(g_shaderCacheMu);
+    return g_replBlocked.count(id) != 0;
+}
+
+static void StoreReplacement(const std::string& id, const std::vector<char>& bytes) {
+    auto ptr = std::make_shared<const std::vector<char>>(bytes);
+    std::unique_lock<std::shared_mutex> lk(g_shaderCacheMu);
+    g_replBlocked.erase(id);
+    g_repl.emplace(id, std::move(ptr));
+}
+
+static void MarkBlockedReplacement(const std::string& id) {
+    std::unique_lock<std::shared_mutex> lk(g_shaderCacheMu);
+    if (!g_repl.count(id)) g_replBlocked.insert(id);
+}
+
+static bool IsPrecachedMs(const std::string& ms) {
+    std::shared_lock<std::shared_mutex> lk(g_shaderCacheMu);
+    return g_precachedMs.count(ms) != 0;
+}
+
+// --- Native 16-bit lowering for the game's own shaders -------------------------------------------
 static std::mutex g_lower16Mu;
 
 static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
@@ -617,11 +751,32 @@ static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
 }
 
 static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
-    std::lock_guard<std::mutex> lk(g_lower16Mu);
+    if (auto cached = FindReplacement(&bc)) {
+        out = *cached;
+        return true;
+    }
     std::string id = ShaderId(bc);
-    if (ReadFileBytes(g_dir + L"precache\\lower16\\" + Widen(id) + L".dxil", out)) return true;
+    if (IsBlockedReplacement(id)) return false;
+
+    std::lock_guard<std::mutex> lk(g_lower16Mu);
+    if (auto cached = FindReplacement(&bc)) {
+        out = *cached;
+        return true;
+    }
+    if (IsBlockedReplacement(id)) return false;
+    if (ReadFileBytes(g_dir + L"precache\\lower16\\" + Widen(id) + L".dxil", out)) {
+        StoreReplacement(id, out);
+        return true;
+    }
     std::wstring dst = g_dir + L"cache\\lower16\\" + Widen(id) + L".dxil";
-    if (ReadFileBytes(dst, out)) return true;
+    if (ReadFileBytes(dst, out)) {
+        StoreReplacement(id, out);
+        return true;
+    }
+    if (GetFileAttributesW((g_dir + L"precache\\lower16\\" + Widen(id) + L".blocked").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MarkBlockedReplacement(id);
+        return false;
+    }
     CreateDirectoryW((g_dir + L"cache\\lower16").c_str(), nullptr);
     CreateDirectoryW((g_dir + L"dump\\lower16").c_str(), nullptr);
     std::wstring src = g_dir + L"dump\\lower16\\" + Widen(id) + L".dxil";
@@ -629,35 +784,73 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     ULONGLONG t0 = GetTickCount64();
     bool ok = RunConvertTool(L"--lower16 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
               ReadFileBytes(dst, out);
+    if (ok) StoreReplacement(id, out);
+    else MarkBlockedReplacement(id);
     Log("lowered native 16-bit shader %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "FAILED, see convert.log",
         (unsigned long long)(GetTickCount64() - t0));
     return ok;
 }
 
 // --- Wave-size repair for fixed-Wave64 GPUs (e.g. AMD Polaris / GCN, RX 580) ---------------------
-// Some SM 6.6 game shaders declare [WaveSize(32)] without actually using wave/quad/derivative ops.
-// Fixed-Wave64 drivers reject those pipelines; tools\wavefix.exe verifies safety and rewrites the
-// wave-size metadata to match the active GPU (64 on Polaris), caching results in cache\wave64\.
 static std::mutex g_wave64Mu;
 
+static bool NeedsWaveRepair(const D3D12_SHADER_BYTECODE* bc) {
+    UINT wmin = g_waveMin.load(std::memory_order_relaxed);
+    if (wmin <= 32 || !bc || !bc->pShaderBytecode || !bc->BytecodeLength) return false;
+    UINT32 decl = ShaderDeclaredMinWave(*bc);
+    return decl > 0 && decl < wmin;
+}
+
 static bool RepairWave64(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
-    std::lock_guard<std::mutex> lk(g_wave64Mu);
+    if (!NeedsWaveRepair(&bc)) return false;
+    if (auto cached = FindReplacement(&bc)) {
+        out = *cached;
+        return true;
+    }
     std::string id = ShaderId(bc);
+    if (IsBlockedReplacement(id)) return false;
+
+    std::lock_guard<std::mutex> lk(g_wave64Mu);
+    if (auto cached = FindReplacement(&bc)) {
+        out = *cached;
+        return true;
+    }
+    if (IsBlockedReplacement(id)) return false;
+    if (ReadFileBytes(g_dir + L"precache\\wave64\\" + Widen(id) + L".dxil", out)) {
+        StoreReplacement(id, out);
+        return true;
+    }
     std::wstring dst = g_dir + L"cache\\wave64\\" + Widen(id) + L".dxil";
-    if (ReadFileBytes(dst, out)) return true;
-    std::wstring tool = g_dir + L"tools\\wavefix.exe";
-    if (GetFileAttributesW(tool.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        LOG_N(1, "no tools\\wavefix.exe next to the proxy; wave-size repair disabled");
+    if (ReadFileBytes(dst, out)) {
+        StoreReplacement(id, out);
+        return true;
+    }
+    if (GetFileAttributesW((g_dir + L"precache\\wave64\\" + Widen(id) + L".blocked").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MarkBlockedReplacement(id);
         return false;
     }
     CreateDirectoryW((g_dir + L"cache\\wave64").c_str(), nullptr);
     CreateDirectoryW((g_dir + L"dump\\wave64").c_str(), nullptr);
     std::wstring src = g_dir + L"dump\\wave64\\" + Widen(id) + L".dxil";
-    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES)
-        WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
+    WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
     ULONGLONG t0 = GetTickCount64();
-    std::wstring cmd = L"\"" + tool + L"\" fix \"" + src + L"\" \"" + dst + L"\"";
-    bool ok = RunTool(std::move(cmd), NORMAL_PRIORITY_CLASS, 30000) == 0 && ReadFileBytes(dst, out);
+    bool ok = false;
+    UINT wmin = g_waveMin.load(std::memory_order_relaxed);
+    if (wmin == 64 && HaveConvExe()) {
+        ok = RunConvertTool(L"--wave64 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
+             ReadFileBytes(dst, out);
+    } else {
+        std::wstring tool = g_dir + L"tools\\wavefix.exe";
+        if (GetFileAttributesW(tool.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            LOG_N(1, "no tools\\wavefix.exe next to the proxy; wave-size repair disabled");
+            return false;
+        }
+        std::wstring wArg = std::to_wstring(wmin >= 32 ? wmin : 64);
+        std::wstring cmd = L"\"" + tool + L"\" fix \"" + src + L"\" \"" + dst + L"\" " + wArg;
+        ok = RunTool(std::move(cmd), NORMAL_PRIORITY_CLASS, 30000) == 0 && ReadFileBytes(dst, out);
+    }
+    if (ok) StoreReplacement(id, out);
+    else MarkBlockedReplacement(id);
     Log("wave-size repair %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "not applicable or failed, see convert.log",
         (unsigned long long)(GetTickCount64() - t0));
     return ok;
@@ -666,16 +859,20 @@ static bool RepairWave64(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out
 // Precache (meshemu-conv.exe only): every mesh shader in the game's pak that runs in VS mode is converted
 // ahead of time into precache\<ms>.cs10.dxil/.vs10.dxil/.meta10, which do not depend on the pixel shader, so
 // BuildEmu finds pipelines the game has never created before. --lower16 on GPUs without native 16-bit ops
-// also fills precache\lower16\. The exe skips the scan when the pak and the exe are unchanged (stamp.txt).
+// also fills precache\lower16\, and --wave64 on fixed-Wave64 GPUs fills precache\wave64\.
 static void RunPrecache() {
     if (!HaveConvExe()) return;
     ULONGLONG t0 = GetTickCount64();
     std::wstring meshemu = g_dir.substr(0, g_dir.size() - 1);  // no trailing '\' before the quote; the exe walks up
-    DWORD code = RunConvertTool(L"precache \"" + meshemu + L"\" \"" + g_dir + L"precache\"" +
-                                    (g_native16.load() == 0 ? L" --lower16" : L""),
+    std::wstring flags;
+    if (g_native16.load() == 0) flags += L" --lower16";
+    if (g_waveMin.load() >= 64) flags += L" --wave64";
+    DWORD code = RunConvertTool(L"precache \"" + meshemu + L"\" \"" + g_dir + L"precache\"" + flags,
                                 BELOW_NORMAL_PRIORITY_CLASS);
-    if (code != ~0u)
+    if (code != ~0u) {
         Log("precache finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
+        LoadShaderCaches();
+    }
 }
 
 static void RequestConvert() {
@@ -700,7 +897,10 @@ static void RequestConvert() {
     }).detach();
 }
 
-static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const std::string& ps, const std::string& as) {
+static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const std::string& ps, const std::string& as,
+                             bool force = false) {
+    // Skip disk writes completely when the mesh shader is already indexed in precache\ (unless BuildEmu fell back).
+    if (!force && as == "none" && IsPrecachedMs(ms)) return;
     std::wstring dump = g_dir + L"dump\\";
     auto save = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const std::string& id, const wchar_t* ext) {
         if (auto bc = sv.shader(t)) WriteFileBytes(dump + Widen(id) + ext, bc->pShaderBytecode, bc->BytecodeLength);
@@ -708,8 +908,8 @@ static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const 
     save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms, L".ms.dxil");
     save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps, L".ps.dxil");
     save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, as, L".as.dxil");
-    // A precached mesh shader needs no per-pair conversion; BuildEmu writes the .pair if its pipeline fails.
-    if (as == "none" && GetFileAttributesW((g_dir + L"precache\\" + Widen(ms) + L".vs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (!force && as == "none" &&
+        GetFileAttributesW((g_dir + L"precache\\" + Widen(ms) + L".vs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES)
         return;
     std::string pair = ms + "_" + ps + (as != "none" ? "_" + as : "") + ".pair";
     if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
@@ -722,8 +922,12 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
     if (e->amplification) { *why = "amplification shader"; return false; }
     std::wstring pair = cache + Widen(e->ms + "_" + e->ps), pre = g_dir + L"precache\\" + Widen(e->ms);
     bool precached = false;
-    if (!ReadFileBytes(pair + L".cs10.dxil", csBytes) || !ReadFileBytes(pair + L".vs10.dxil", vsBytes) ||
-        !ReadFileBytes(pair + L".meta10", metaBytes)) {
+    bool preferPrecache = !e->noPrecache && IsPrecachedMs(e->ms);
+    if (preferPrecache && ReadFileBytes(pre + L".vs10.dxil", vsBytes) && ReadFileBytes(pre + L".cs10.dxil", csBytes) &&
+        ReadFileBytes(pre + L".meta10", metaBytes)) {
+        precached = true;
+    } else if (!ReadFileBytes(pair + L".cs10.dxil", csBytes) || !ReadFileBytes(pair + L".vs10.dxil", vsBytes) ||
+               !ReadFileBytes(pair + L".meta10", metaBytes)) {
         // No per-pair conversion (yet): the precached one for the mesh shader (.vs10 is written last).
         if (e->noPrecache || !ReadFileBytes(pre + L".vs10.dxil", vsBytes) || !ReadFileBytes(pre + L".cs10.dxil", csBytes) ||
             !ReadFileBytes(pre + L".meta10", metaBytes)) {
@@ -828,6 +1032,82 @@ static UINT64 ShaderFeatureFlags(const D3D12_SHADER_BYTECODE& bc) {
     return 0;
 }
 
+// MinimumExpectedWaveLaneCount from the container's PSV0 runtime info (0 if undeclared).
+static UINT32 ShaderDeclaredMinWave(const D3D12_SHADER_BYTECODE& bc) {
+    const unsigned char* p = (const unsigned char*)bc.pShaderBytecode;
+    if (!p || bc.BytecodeLength < 32 || memcmp(p, "DXBC", 4) != 0) return 0;
+    UINT32 parts = *(const UINT32*)(p + 28);
+    for (UINT32 i = 0; i < parts && 32 + 4 * (i + 1) <= bc.BytecodeLength; i++) {
+        UINT32 off = *(const UINT32*)(p + 32 + 4 * i);
+        if (off + 36 > bc.BytecodeLength) continue;
+        if (memcmp(p + off, "PSV0", 4) == 0) {
+            UINT32 psvSz = *(const UINT32*)(p + off + 4);
+            UINT32 infoSz = *(const UINT32*)(p + off + 8);
+            if (psvSz >= 28 && infoSz >= 24 && infoSz != ~0u)
+                return *(const UINT32*)(p + off + 28);
+        }
+    }
+    return 0;
+}
+
+// --- Skip-token PSO for unconvertible / unsupported shaders (adapted from FF7RebirthLegacyGPUCompat, MIT) ---
+// Prevents fatal crashes when a non-essential PSO (such as the 7 ReflectionEnvironmentCS shaders that use
+// true native 16-bit half arithmetic) is rejected by hardware; draws/dispatches recorded while bound are dropped.
+static std::atomic<void*> g_skipTokens[16] = {};
+static std::atomic<int> g_skipTokenCount{0};
+static std::mutex g_skipTokenMu;
+static std::unordered_map<ID3D12Device*, ID3D12PipelineState*> g_devSkipTokens;
+
+static bool IsSkipTokenPso(void* p) {
+    if (!p || g_skipTokenCount.load(std::memory_order_relaxed) == 0) return false;
+    int n = g_skipTokenCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (g_skipTokens[i].load(std::memory_order_relaxed) == p) return true;
+    return false;
+}
+
+static HRESULT ReturnSkipTokenPso(ID3D12Device* dev, REFIID riid, void** out) {
+    if (!dev || !out) return E_FAIL;
+    ID3D12PipelineState* tok = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_skipTokenMu);
+        auto it = g_devSkipTokens.find(dev);
+        if (it != g_devSkipTokens.end()) {
+            tok = it->second;
+        } else {
+            D3D12_ROOT_SIGNATURE_DESC1 emptyDesc = {};
+            ID3DBlob* blob = Serialize(emptyDesc);
+            ID3D12RootSignature* rs = nullptr;
+            if (blob) {
+                ORIG(t_devCreateRootSignature, dev, decltype(&Hk_CreateRootSignature))(
+                    dev, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
+                blob->Release();
+            }
+            if (rs) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+                cd.pRootSignature = rs;
+                cd.CS = {kEmptyCs, sizeof(kEmptyCs)};
+                using CreateCompFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*,
+                                                                 REFIID, void**);
+                ORIG(t_devCreateComputePipelineState, dev, CreateCompFn)(dev, &cd, IID_PPV_ARGS(&tok));
+                rs->Release();
+            }
+            if (tok) {
+                int idx = g_skipTokenCount.load(std::memory_order_relaxed);
+                if (idx < 16) {
+                    g_skipTokens[idx].store(tok, std::memory_order_relaxed);
+                    g_skipTokenCount.store(idx + 1, std::memory_order_release);
+                }
+                g_devSkipTokens[dev] = tok;
+                Log("created skip-token PSO %p for unsupported pipelines on device %p", tok, dev);
+            }
+        }
+    }
+    if (!tok) return E_FAIL;
+    LOG_N(50, "substituting skip-token PSO %p for rejected pipeline", tok);
+    return tok->QueryInterface(riid, out);
+}
+
 static void ReportFailedShader(std::string& line, const char* stage, const D3D12_SHADER_BYTECODE* bc) {
     if (!bc || !bc->pShaderBytecode || !bc->BytecodeLength) return;
     std::string id = ShaderId(*bc);
@@ -877,6 +1157,31 @@ static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<st
     return any;
 }
 
+// Proactive in-memory stream replacement before calling the driver or ID3D12PipelineLibrary.
+static bool ReplaceStreamCached(const StreamView& sv, StreamBuilder& b, std::vector<ShaderBlobPtr>& keep) {
+    bool any = false;
+    keep.reserve(8);
+    for (auto& it : sv.items) {
+        switch (it.type) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
+            auto bc = &((const SubObj<D3D12_SHADER_BYTECODE>*)it.ptr)->inner;
+            if (auto repl = FindReplacement(bc)) {
+                keep.push_back(repl);
+                b.add(it.type, D3D12_SHADER_BYTECODE{repl->data(), repl->size()});
+                any = true;
+                continue;
+            }
+            break;
+        }
+        default: break;
+        }
+        b.raw(it.ptr, it.size);
+    }
+    return any;
+}
+
 // Rebuilds a pipeline state stream with any WaveSize(32) shaders safely rewritten for the GPU's wave width.
 static bool RepairStreamWave64(const StreamView& sv, StreamBuilder& b, std::vector<std::vector<char>>& keep) {
     bool any = false;
@@ -887,7 +1192,7 @@ static bool RepairStreamWave64(const StreamView& sv, StreamBuilder& b, std::vect
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
             auto bc = &((const SubObj<D3D12_SHADER_BYTECODE>*)it.ptr)->inner;
-            if (bc->pShaderBytecode && bc->BytecodeLength) {
+            if (NeedsWaveRepair(bc)) {
                 keep.emplace_back();
                 if (RepairWave64(*bc, keep.back())) {
                     b.add(it.type, D3D12_SHADER_BYTECODE{keep.back().data(), keep.back().size()});
@@ -908,20 +1213,44 @@ static bool RepairStreamWave64(const StreamView& sv, StreamBuilder& b, std::vect
 static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
                                                                 REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_CreateGraphicsPipelineState));
-    HRESULT hr = orig(self, d, riid, out);
-    if (FAILED(hr) && d) {
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC nd = *d;
+    if (!d) return orig(self, d, riid, out);
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC cd = *d;
+    ShaderBlobPtr cached[5];
+    D3D12_SHADER_BYTECODE* cbcs[5] = {&cd.VS, &cd.HS, &cd.DS, &cd.GS, &cd.PS};
+    bool preReplaced = false;
+    for (int i = 0; i < 5; i++) {
+        if ((cached[i] = FindReplacement(cbcs[i]))) {
+            *cbcs[i] = {cached[i]->data(), cached[i]->size()};
+            preReplaced = true;
+        }
+    }
+    HRESULT hr = orig(self, preReplaced ? &cd : d, riid, out);
+    if (FAILED(hr)) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC nd = preReplaced ? cd : *d;
         std::vector<char> low[5];
         D3D12_SHADER_BYTECODE* bcs[5] = {&nd.VS, &nd.HS, &nd.DS, &nd.GS, &nd.PS};
         bool any = false;
         for (int i = 0; i < 5; i++)
-            if (Needs16(bcs[i]) && Lower16(*bcs[i], low[i])) {
+            if (!cached[i] && Needs16(bcs[i]) && Lower16(*bcs[i], low[i])) {
                 *bcs[i] = {low[i].data(), low[i].size()};
                 any = true;
             }
         if (any) {
             hr = orig(self, &nd, riid, out);
             LOG_N(300, "game graphics pipeline retried with 16-bit-lowered shaders -> %08x", hr);
+            if (SUCCEEDED(hr)) return hr;
+        }
+        std::vector<char> wave[5];
+        bool anyWave = false;
+        for (int i = 0; i < 5; i++)
+            if (!cached[i] && NeedsWaveRepair(bcs[i]) && RepairWave64(*bcs[i], wave[i])) {
+                *bcs[i] = {wave[i].data(), wave[i].size()};
+                anyWave = true;
+            }
+        if (anyWave) {
+            hr = orig(self, &nd, riid, out);
+            LOG_N(300, "game graphics pipeline retried with wave-size-repaired shaders -> %08x", hr);
             if (SUCCEEDED(hr)) return hr;
         }
         std::string line;
@@ -931,6 +1260,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* se
         ReportFailedShader(line, "gs", &d->GS);
         ReportFailedShader(line, "ps", &d->PS);
         LOG_N(300, "game pipeline creation failed %08x (graphics):%s", hr, line.c_str());
+        if (out) hr = ReturnSkipTokenPso(self, riid, out);
     }
     return hr;
 }
@@ -938,27 +1268,36 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* se
 static HRESULT STDMETHODCALLTYPE Hk_CreateComputePipelineState(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d,
                                                                REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateComputePipelineState, self, decltype(&Hk_CreateComputePipelineState));
-    HRESULT hr = orig(self, d, riid, out);
-    if (FAILED(hr) && d) {
-        std::vector<char> low;
-        if (Needs16(&d->CS) && Lower16(d->CS, low)) {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
-            nd.CS = {low.data(), low.size()};
-            hr = orig(self, &nd, riid, out);
-            LOG_N(300, "compute pipeline retried with a 16-bit-lowered shader -> %08x", hr);
-            if (SUCCEEDED(hr)) return hr;
-        }
-        std::vector<char> wave;
-        if (d->CS.pShaderBytecode && d->CS.BytecodeLength && RepairWave64(d->CS, wave)) {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
-            nd.CS = {wave.data(), wave.size()};
-            hr = orig(self, &nd, riid, out);
-            LOG_N(300, "compute pipeline retried with a wave-size-repaired shader -> %08x", hr);
-            if (SUCCEEDED(hr)) return hr;
+    if (!d) return orig(self, d, riid, out);
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = *d;
+    ShaderBlobPtr cached = FindReplacement(&cd.CS);
+    if (cached) cd.CS = {cached->data(), cached->size()};
+
+    HRESULT hr = orig(self, cached ? &cd : d, riid, out);
+    if (FAILED(hr)) {
+        if (!cached) {
+            std::vector<char> low;
+            if (Needs16(&d->CS) && Lower16(d->CS, low)) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
+                nd.CS = {low.data(), low.size()};
+                hr = orig(self, &nd, riid, out);
+                LOG_N(300, "compute pipeline retried with a 16-bit-lowered shader -> %08x", hr);
+                if (SUCCEEDED(hr)) return hr;
+            }
+            std::vector<char> wave;
+            if (NeedsWaveRepair(&d->CS) && RepairWave64(d->CS, wave)) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
+                nd.CS = {wave.data(), wave.size()};
+                hr = orig(self, &nd, riid, out);
+                LOG_N(300, "compute pipeline retried with a wave-size-repaired shader -> %08x", hr);
+                if (SUCCEEDED(hr)) return hr;
+            }
         }
         std::string line;
         ReportFailedShader(line, "cs", &d->CS);
         LOG_N(300, "compute pipeline creation failed %08x:%s", hr, line.c_str());
+        if (out) hr = ReturnSkipTokenPso(self, riid, out);
     }
     return hr;
 }
@@ -973,11 +1312,16 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     }
     auto msBc = sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS);
     if (!msBc) {
-        HRESULT hr = orig(self, desc, riid, out);
+        StreamBuilder preB;
+        std::vector<ShaderBlobPtr> preKeep;
+        bool preReplaced = ReplaceStreamCached(sv, preB, preKeep);
+        auto preDesc = preB.desc();
+        HRESULT hr = orig(self, preReplaced ? &preDesc : desc, riid, out);
         if (FAILED(hr)) {
+            StreamView curSv(preReplaced ? &preDesc : desc);
             StreamBuilder b;
             std::vector<std::vector<char>> keep;
-            if (LowerStream16(sv, b, keep)) {
+            if (LowerStream16(curSv, b, keep)) {
                 auto nd = b.desc();
                 HRESULT hr2 = orig(self, &nd, riid, out);
                 LOG_N(300, "game pipeline retried with 16-bit-lowered shaders -> %08x", hr2);
@@ -985,13 +1329,14 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
             }
             StreamBuilder wb;
             std::vector<std::vector<char>> wkeep;
-            if (RepairStreamWave64(sv, wb, wkeep)) {
+            if (RepairStreamWave64(curSv, wb, wkeep)) {
                 auto nd = wb.desc();
                 HRESULT hr2 = orig(self, &nd, riid, out);
                 LOG_N(300, "game pipeline retried with wave-size-repaired shaders -> %08x", hr2);
                 if (SUCCEEDED(hr2)) return hr2;
             }
             ReportFailedStream(sv, hr);
+            if (out) hr = ReturnSkipTokenPso(self, riid, out);
         }
         return hr;
     }
@@ -1008,10 +1353,16 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
         e->rs = ((const SubObj<ID3D12RootSignature*>*)rsItem->ptr)->inner;
         if (e->rs) e->rs->AddRef();  // kept for late builds
     }
-    if (psBc) e->psBytes.assign((const char*)psBc->pShaderBytecode, (const char*)psBc->pShaderBytecode + psBc->BytecodeLength);
-    if (psBc && g_native16.load() == 0 && Needs16(psBc)) {
-        std::vector<char> low;
-        if (Lower16(*psBc, low)) e->psBytes = low;  // the emulated pipeline pairs it with our VS
+    if (psBc) {
+        if (auto repl = FindReplacement(psBc)) {
+            e->psBytes = *repl;
+        } else {
+            e->psBytes.assign((const char*)psBc->pShaderBytecode, (const char*)psBc->pShaderBytecode + psBc->BytecodeLength);
+            if (g_native16.load() == 0 && Needs16(psBc)) {
+                std::vector<char> low;
+                if (Lower16(*psBc, low)) e->psBytes = std::move(low);  // the emulated pipeline pairs it with our VS
+            }
+        }
     }
 
     // Null pipeline for the app; base stream kept for building the emulated one.
@@ -1039,6 +1390,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
 
     const char* why = "";
     bool have = SUCCEEDED(hr) && BuildEmu(e, self, &why);
+    if (!have && e->noPrecache) DumpMeshPipeline(sv, e->ms, e->ps, as, true);
     LOG_N(400, "mesh PSO ms=%s ps=%s as=%s -> %s%s %08x", e->ms.c_str(), e->ps.c_str(), as.c_str(),
           have ? "emulated" : "null: ", why, hr);
     if (SUCCEEDED(hr) && out && *out) {
@@ -1055,18 +1407,57 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pipeline libraries: never serve or store emulated mesh pipelines.
+// Pipeline libraries: never serve or store emulated mesh pipelines or skip-tokens, and swap
+// repaired (lower16 / wave64) bytecode proactively so UE4's PSO library caches fixed pipelines.
 // ---------------------------------------------------------------------------------------------
+
+static HRESULT STDMETHODCALLTYPE Hk_LibLoadGraphicsPipeline(ID3D12PipelineLibrary* self, LPCWSTR name,
+                                                            const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
+                                                            REFIID riid, void** out) {
+    auto orig = ORIG(t_libLoadGraphicsPipeline, self, decltype(&Hk_LibLoadGraphicsPipeline));
+    if (!d) return orig(self, name, d, riid, out);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC cd = *d;
+    ShaderBlobPtr cached[5];
+    D3D12_SHADER_BYTECODE* bcs[5] = {&cd.VS, &cd.HS, &cd.DS, &cd.GS, &cd.PS};
+    bool any = false;
+    for (int i = 0; i < 5; i++)
+        if ((cached[i] = FindReplacement(bcs[i]))) {
+            *bcs[i] = {cached[i]->data(), cached[i]->size()};
+            any = true;
+        }
+    return orig(self, name, any ? &cd : d, riid, out);
+}
+
+static HRESULT STDMETHODCALLTYPE Hk_LibLoadComputePipeline(ID3D12PipelineLibrary* self, LPCWSTR name,
+                                                           const D3D12_COMPUTE_PIPELINE_STATE_DESC* d,
+                                                           REFIID riid, void** out) {
+    auto orig = ORIG(t_libLoadComputePipeline, self, decltype(&Hk_LibLoadComputePipeline));
+    if (!d) return orig(self, name, d, riid, out);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = *d;
+    ShaderBlobPtr cached = FindReplacement(&cd.CS);
+    if (cached) cd.CS = {cached->data(), cached->size()};
+    return orig(self, name, cached ? &cd : d, riid, out);
+}
 
 static HRESULT STDMETHODCALLTYPE Hk_LibLoadPipeline(ID3D12PipelineLibrary1* self, LPCWSTR name,
                                                     const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** out) {
+    auto orig = ORIG(t_libLoadPipeline, self, decltype(&Hk_LibLoadPipeline));
     StreamView sv(desc);
-    if (sv.ok && sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)) return E_INVALIDARG;  // forced cache miss
-    return ORIG(t_libLoadPipeline, self, decltype(&Hk_LibLoadPipeline))(self, name, desc, riid, out);
+    if (sv.ok) {
+        if (sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) || sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS))
+            return E_INVALIDARG;  // forced cache miss
+        StreamBuilder b;
+        std::vector<ShaderBlobPtr> keep;
+        if (ReplaceStreamCached(sv, b, keep)) {
+            auto nd = b.desc();
+            return orig(self, name, &nd, riid, out);
+        }
+    }
+    return orig(self, name, desc, riid, out);
 }
 
 static HRESULT STDMETHODCALLTYPE Hk_LibStorePipeline(ID3D12PipelineLibrary* self, LPCWSTR name, ID3D12PipelineState* pso) {
-    if (FindEmu(pso)) return S_OK;
+    if (IsSkipTokenPso(pso) || FindEmu(pso)) return S_OK;
     return ORIG(t_libStorePipeline, self, decltype(&Hk_LibStorePipeline))(self, name, pso);
 }
 
@@ -1074,11 +1465,17 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineLibrary(ID3D12Device1* self, c
                                                           void** out) {
     HRESULT hr = ORIG(t_devCreatePipelineLibrary, self, decltype(&Hk_CreatePipelineLibrary))(self, blob, len, riid, out);
     if (SUCCEEDED(hr) && out && *out) {
-        ID3D12PipelineLibrary1* lib = nullptr;
-        if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&lib)))) {
-            HookSlot(t_libLoadPipeline, lib, kLibLoadPipeline, (void*)&Hk_LibLoadPipeline);
-            HookSlot(t_libStorePipeline, lib, kLibStorePipeline, (void*)&Hk_LibStorePipeline);
-            lib->Release();
+        ID3D12PipelineLibrary* lib0 = nullptr;
+        if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&lib0)))) {
+            HookSlot(t_libStorePipeline, lib0, kLibStorePipeline, (void*)&Hk_LibStorePipeline);
+            HookSlot(t_libLoadGraphicsPipeline, lib0, kLibLoadGraphicsPipeline, (void*)&Hk_LibLoadGraphicsPipeline);
+            HookSlot(t_libLoadComputePipeline, lib0, kLibLoadComputePipeline, (void*)&Hk_LibLoadComputePipeline);
+            lib0->Release();
+        }
+        ID3D12PipelineLibrary1* lib1 = nullptr;
+        if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&lib1)))) {
+            HookSlot(t_libLoadPipeline, lib1, kLibLoadPipeline, (void*)&Hk_LibLoadPipeline);
+            lib1->Release();
         }
     }
     return hr;
@@ -1150,19 +1547,33 @@ struct BindState {
 };
 
 struct ClState {
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12PipelineState* pso = nullptr;
+    bool skipping = false;
     D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     bool hasIb = false;
     D3D12_INDEX_BUFFER_VIEW ib = {};
     BindState gfx, cmp;
-    // States of the emulation buffers in this command list (buffers decay to COMMON between submissions).
+    ID3D12RootSignature* retainedComputeRs = nullptr;
+    uint64_t gfxDirty = ~0ull;
+    bool opaqueState = false;
+    ID3D12DescriptorHeap* heaps[2] = {};
+    // States of the emulation buffers in this command list (returned to COMMON at Close).
     D3D12_RESOURCE_STATES scratchState = D3D12_RESOURCE_STATE_COMMON;
-    void reset(ID3D12PipelineState* p) {
+    void clearBindings(ID3D12PipelineState* p, bool skip) {
         pso = p;
+        skipping = skip;
         topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         hasIb = false;
         gfx.reset(nullptr);
         cmp.reset(nullptr);
+        retainedComputeRs = nullptr;
+        gfxDirty = ~0ull;
+        opaqueState = false;
+        heaps[0] = heaps[1] = nullptr;
+    }
+    void reset(ID3D12PipelineState* p, bool skip) {
+        clearBindings(p, skip);
         scratchState = D3D12_RESOURCE_STATE_COMMON;
     }
 };
@@ -1192,36 +1603,142 @@ static ClState* Cl(void* list) {
 }
 
 using List = ID3D12GraphicsCommandList6;
+static void RestoreComputeState(List* self, ClState* s);
+static void ReturnScratchToCommonOnClose(List* self, ClState* s);
+
+static HRESULT STDMETHODCALLTYPE Hk_ClClose(List* self) {
+    ClState* s = Cl(self);
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    ReturnScratchToCommonOnClose(self, s);
+    return ORIG(t_clClose, self, decltype(&Hk_ClClose))(self);
+}
 
 static HRESULT STDMETHODCALLTYPE Hk_ClReset(List* self, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
-    Cl(self)->reset(pso);
-    return ORIG(t_clReset, self, decltype(&Hk_ClReset))(self, alloc, pso);
+    bool skip = IsSkipTokenPso(pso);
+    Cl(self)->reset(skip ? nullptr : pso, skip);
+    return ORIG(t_clReset, self, decltype(&Hk_ClReset))(self, alloc, skip ? nullptr : pso);
 }
 
 static void STDMETHODCALLTYPE Hk_ClClearState(List* self, ID3D12PipelineState* pso) {
-    Cl(self)->reset(pso);
-    ORIG(t_clClearState, self, decltype(&Hk_ClClearState))(self, pso);
+    bool skip = IsSkipTokenPso(pso);
+    Cl(self)->clearBindings(skip ? nullptr : pso, skip);  // resource barrier states survive ClearState
+    ORIG(t_clClearState, self, decltype(&Hk_ClClearState))(self, skip ? nullptr : pso);
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetPipelineState(List* self, ID3D12PipelineState* pso) {
-    Cl(self)->pso = pso;
-    ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, pso);
+    ClState* s = Cl(self);
+    bool skip = IsSkipTokenPso(pso);
+    s->skipping = skip;
+    s->pso = skip ? nullptr : pso;
+    if (!skip) ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, pso);
+}
+
+static void STDMETHODCALLTYPE Hk_ClDrawInstanced(List* self, UINT a, UINT b, UINT c, UINT d) {
+    if (Cl(self)->skipping) return;
+    ORIG(t_clDrawInstanced, self, decltype(&Hk_ClDrawInstanced))(self, a, b, c, d);
+}
+
+static void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(List* self, UINT a, UINT b, UINT c, INT d, UINT e) {
+    if (Cl(self)->skipping) return;
+    ORIG(t_clDrawIndexedInstanced, self, decltype(&Hk_ClDrawIndexedInstanced))(self, a, b, c, d, e);
+}
+
+static void STDMETHODCALLTYPE Hk_ClDispatch(List* self, UINT x, UINT y, UINT z) {
+    ClState* s = Cl(self);
+    if (s->skipping) return;
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    ORIG(t_clDispatch, self, decltype(&Hk_ClDispatch))(self, x, y, z);
+}
+
+static void STDMETHODCALLTYPE Hk_ClExecuteBundle(List* self, ID3D12GraphicsCommandList* bundle) {
+    ClState* s = Cl(self);
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    s->opaqueState = true;
+    ORIG(t_clExecuteBundle, self, decltype(&Hk_ClExecuteBundle))(self, bundle);
+}
+
+static void STDMETHODCALLTYPE Hk_ClSetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorHeap* const* heaps) {
+    ClState* s = Cl(self);
+    ID3D12DescriptorHeap* next[2] = {};
+    for (UINT i = 0; i < n; i++) {
+        if (!heaps[i]) continue;
+        UINT t = (UINT)heaps[i]->GetDesc().Type;
+        if (t < 2) next[t] = heaps[i];
+    }
+    if (s->heaps[0] != next[0] || s->heaps[1] != next[1]) {
+        if (s->retainedComputeRs) RestoreComputeState(self, s);
+        for (auto& a : s->gfx.args)
+            if (a.kind == RootArg::Table) a.kind = RootArg::None;
+        for (auto& a : s->cmp.args)
+            if (a.kind == RootArg::Table) a.kind = RootArg::None;
+        s->gfxDirty = ~0ull;
+        s->heaps[0] = next[0];
+        s->heaps[1] = next[1];
+    }
+    ORIG(t_clSetDescriptorHeaps, self, decltype(&Hk_ClSetDescriptorHeaps))(self, n, heaps);
+}
+
+static void STDMETHODCALLTYPE Hk_ClSetProtectedResourceSession(List* self, ID3D12ProtectedResourceSession* session) {
+    Cl(self)->clearBindings(nullptr, false);
+    ORIG(t_clSetProtectedResourceSession, self, decltype(&Hk_ClSetProtectedResourceSession))(self, session);
+}
+
+static void STDMETHODCALLTYPE Hk_ClInitializeMetaCommand(List* self, ID3D12MetaCommand* cmd, const void* p, SIZE_T sz) {
+    ClState* s = Cl(self);
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    s->opaqueState = true;
+    ORIG(t_clInitializeMetaCommand, self, decltype(&Hk_ClInitializeMetaCommand))(self, cmd, p, sz);
+}
+
+static void STDMETHODCALLTYPE Hk_ClExecuteMetaCommand(List* self, ID3D12MetaCommand* cmd, const void* p, SIZE_T sz) {
+    ClState* s = Cl(self);
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    s->opaqueState = true;
+    ORIG(t_clExecuteMetaCommand, self, decltype(&Hk_ClExecuteMetaCommand))(self, cmd, p, sz);
+}
+
+static void STDMETHODCALLTYPE Hk_ClDispatchRays(List* self, const D3D12_DISPATCH_RAYS_DESC* desc) {
+    ClState* s = Cl(self);
+    if (s->skipping) return;
+    if (s->retainedComputeRs) RestoreComputeState(self, s);
+    ORIG(t_clDispatchRays, self, decltype(&Hk_ClDispatchRays))(self, desc);
+}
+
+static void STDMETHODCALLTYPE Hk_ClRSSetShadingRate(List* self, D3D12_SHADING_RATE r, const D3D12_SHADING_RATE_COMBINER* c) {
+    if (g_vrsTier.load(std::memory_order_relaxed) == 0) return;
+    ORIG(t_clRSSetShadingRate, self, decltype(&Hk_ClRSSetShadingRate))(self, r, c);
+}
+
+static void STDMETHODCALLTYPE Hk_ClRSSetShadingRateImage(List* self, ID3D12Resource* img) {
+    if (g_vrsTier.load(std::memory_order_relaxed) == 0) return;
+    ORIG(t_clRSSetShadingRateImage, self, decltype(&Hk_ClRSSetShadingRateImage))(self, img);
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(List* self, ID3D12RootSignature* rs) {
-    Cl(self)->cmp.reset(rs);
+    ClState* s = Cl(self);
+    s->retainedComputeRs = nullptr;
+    s->gfxDirty = ~0ull;
+    s->cmp.reset(rs);
     ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature))(self, rs);
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12RootSignature* rs) {
-    Cl(self)->gfx.reset(rs);
+    ClState* s = Cl(self);
+    if (s->gfx.rs != rs) s->gfxDirty = ~0ull;
+    s->gfx.reset(rs);
     ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature))(self, rs);
 }
 
 // Root argument setters: slot 31..42 alternate compute/graphics.
 #define ROOT_SETTER(Name, slot, isGfx, Params, Record, Call)                                       \
     static void STDMETHODCALLTYPE Name Params {                                                    \
-        BindState& bs = isGfx ? Cl(self)->gfx : Cl(self)->cmp;                                     \
+        ClState* _s = Cl(self);                                                                    \
+        if constexpr (isGfx) {                                                                     \
+            _s->gfxDirty |= (i < 64 ? (1ull << i) : ~0ull);                                        \
+        } else if (_s->retainedComputeRs) {                                                        \
+            RestoreComputeState(self, _s);                                                         \
+        }                                                                                          \
+        BindState& bs = isGfx ? _s->gfx : _s->cmp;                                                 \
         Record;                                                                                    \
         ((decltype(&Name))OrigFor(t_clSetRoot[slot - 31], self))Call;                              \
     }
@@ -1421,6 +1938,13 @@ static void ToStates(List* self, ClState* s, D3D12_RESOURCE_STATES scratch) {
     Barriers(self, 1, &b);
 }
 
+static void ReturnScratchToCommonOnClose(List* self, ClState* s) {
+    if (s->type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        s->scratchState != D3D12_RESOURCE_STATE_COMMON && g_emu.scratch) {
+        ToStates(self, s, D3D12_RESOURCE_STATE_COMMON);
+    }
+}
+
 // Bind graphics root arguments as compute root arguments (same root signature).
 static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& b) {
     CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, rs);
@@ -1431,7 +1955,8 @@ static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& 
             ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
             break;
         case RootArg::Consts:
-            ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
+            if (!a.consts.empty())
+                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
             break;
         case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
         case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
@@ -1441,10 +1966,54 @@ static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& 
     }
 }
 
-static void RestoreAfterEmu(List* self, ClState* s) {
-    SetPso(self, s->pso);
-    if (s->hasIb) CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &s->ib);
+static void RestoreComputeState(List* self, ClState* s) {
+    if (!s->retainedComputeRs) return;
+    s->retainedComputeRs = nullptr;
+    s->gfxDirty = ~0ull;
     if (s->cmp.rs) BindAsCompute(self, s->cmp.rs, s->cmp);
+}
+
+// Retains emulation compute root signature & bindings across consecutive emulated draws on direct lists,
+// replaying only dirty graphics root parameters (adapted from FF7RebirthLegacyGPUCompat, MIT).
+static void BindEmuCompute(List* self, ClState* s, EmuPso* e) {
+    bool canRetain = (s->type == D3D12_COMMAND_LIST_TYPE_DIRECT) && !s->opaqueState;
+    bool sameRs = canRetain && (s->retainedComputeRs == e->computeRs);
+    if (!sameRs) {
+        CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, e->computeRs);
+    }
+    UINT limit = (e->emuUav >= 0 && (UINT)e->emuUav < (UINT)s->gfx.args.size())
+                     ? (UINT)e->emuUav
+                     : (UINT)s->gfx.args.size();
+    uint64_t mask = sameRs ? s->gfxDirty : ~0ull;
+    for (UINT i = 0; i < limit; i++) {
+        if (i < 64 && !((mask >> i) & 1ull)) continue;
+        const RootArg& a = s->gfx.args[i];
+        switch (a.kind) {
+        case RootArg::Table:
+            ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+            break;
+        case RootArg::Consts:
+            if (!a.consts.empty())
+                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
+            break;
+        case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
+        case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
+        case RootArg::Uav: ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, i, a.value); break;
+        default: break;
+        }
+    }
+    if (canRetain) {
+        s->retainedComputeRs = e->computeRs;
+        s->gfxDirty = 0;
+    } else {
+        s->retainedComputeRs = nullptr;
+    }
+}
+
+static void RestoreAfterEmu(List* self, ClState* s) {
+    if (s->pso && !s->skipping) SetPso(self, s->pso);
+    CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, s->hasIb ? &s->ib : nullptr);
+    if (!s->retainedComputeRs && s->cmp.rs) BindAsCompute(self, s->cmp.rs, s->cmp);
     if (s->topo != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
         CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, s->topo);
 }
@@ -1538,6 +2107,7 @@ static void SampleDrawSize(List* self, EmuPso* e) {
 
 static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT z) {
     ClState* s = Cl(self);
+    if (s->skipping) return;
     EmuPso* e = FindEmu(s->pso);
     if (!EmuReady(self, s, e)) {
         if ((g_skippedDispatchMesh.fetch_add(1) & 0xffff) == 0)
@@ -1579,7 +2149,7 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
                 UINT64 prof = ProfBegin(self);
                 ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 SetPso(self, e->cs);
-                BindAsCompute(self, e->computeRs, s->gfx);
+                BindEmuCompute(self, s, e);
                 ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
                 ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, dimsVA);
                 ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, o, 0);
@@ -1620,7 +2190,7 @@ static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, U
         UINT64 prof = ProfBegin(self);
         ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         SetPso(self, e->cs);
-        BindAsCompute(self, e->computeRs, s->gfx);
+        BindEmuCompute(self, s, e);
         ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
         ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, argsVA + (UINT64)k * argStride);
         ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, kNoOffset, 0);
@@ -1655,17 +2225,20 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
             stride = it->second;
         }
     }
+    ClState* s = Cl(self);
     if (!mesh) {
+        if (s->skipping) return;
+        if (s->retainedComputeRs) RestoreComputeState(self, s);
         ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect))(self, sig, maxCount, args, argsOff, count, countOff);
         return;
     }
-    ClState* s = Cl(self);
+    if (s->skipping) return;
     EmuPso* e = FindEmu(s->pso);
     if (count) LOG_N(10, "ExecuteIndirect(DispatchMesh) with a count buffer is not supported; skipped");
     if (stride && maxCount && maxCount <= 64 && !count && EmuReady(self, s, e)) {
         LOG_N(30, "ExecuteIndirect(DispatchMesh) emulated: ms=%s maxCount=%u", e->ms.c_str(), maxCount);
         EmulateIndirect(self, s, e, stride, maxCount, args, argsOff);
-        if ((g_emulatedIndirect.load() & 0x3fff) == 0)
+        if ((g_emulatedIndirect.load() & 0x1ffff) == 0)
             Log("emulated ExecuteIndirect: %llu, skipped: %llu", (unsigned long long)g_emulatedIndirect.load(),
                 (unsigned long long)g_skippedIndirect.load());
         return;
@@ -1678,9 +2251,15 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
 static void HookCommandList(void* obj) {
     ID3D12GraphicsCommandList6* l = nullptr;
     if (FAILED(((IUnknown*)obj)->QueryInterface(IID_PPV_ARGS(&l)))) return;
+    HookSlot(t_clClose, l, kClClose, (void*)&Hk_ClClose);
     HookSlot(t_clReset, l, kClReset, (void*)&Hk_ClReset);
     HookSlot(t_clClearState, l, kClClearState, (void*)&Hk_ClClearState);
+    HookSlot(t_clDrawInstanced, l, kClDrawInstanced, (void*)&Hk_ClDrawInstanced);
+    HookSlot(t_clDrawIndexedInstanced, l, kClDrawIndexedInstanced, (void*)&Hk_ClDrawIndexedInstanced);
+    HookSlot(t_clDispatch, l, kClDispatch, (void*)&Hk_ClDispatch);
     HookSlot(t_clSetPipelineState, l, kClSetPipelineState, (void*)&Hk_ClSetPipelineState);
+    HookSlot(t_clExecuteBundle, l, kClExecuteBundle, (void*)&Hk_ClExecuteBundle);
+    HookSlot(t_clSetDescriptorHeaps, l, kClSetDescriptorHeaps, (void*)&Hk_ClSetDescriptorHeaps);
     HookSlot(t_clSetComputeRootSignature, l, kClSetComputeRootSignature, (void*)&Hk_ClSetComputeRootSignature);
     HookSlot(t_clSetGraphicsRootSignature, l, kClSetGraphicsRootSignature, (void*)&Hk_ClSetGraphicsRootSignature);
     void* setters[12] = {(void*)&Hk_CSetTable, (void*)&Hk_GSetTable, (void*)&Hk_CSetC1, (void*)&Hk_GSetC1,
@@ -1690,6 +2269,12 @@ static void HookCommandList(void* obj) {
     HookSlot(t_clIASetPrimitiveTopology, l, kClIASetPrimitiveTopology, (void*)&Hk_ClIASetPrimitiveTopology);
     HookSlot(t_clIASetIndexBuffer, l, kClIASetIndexBuffer, (void*)&Hk_ClIASetIndexBuffer);
     HookSlot(t_clExecuteIndirect, l, kClExecuteIndirect, (void*)&Hk_ClExecuteIndirect);
+    HookSlot(t_clSetProtectedResourceSession, l, kClSetProtectedResourceSession, (void*)&Hk_ClSetProtectedResourceSession);
+    HookSlot(t_clInitializeMetaCommand, l, kClInitializeMetaCommand, (void*)&Hk_ClInitializeMetaCommand);
+    HookSlot(t_clExecuteMetaCommand, l, kClExecuteMetaCommand, (void*)&Hk_ClExecuteMetaCommand);
+    HookSlot(t_clDispatchRays, l, kClDispatchRays, (void*)&Hk_ClDispatchRays);
+    HookSlot(t_clRSSetShadingRate, l, kClRSSetShadingRate, (void*)&Hk_ClRSSetShadingRate);
+    HookSlot(t_clRSSetShadingRateImage, l, kClRSSetShadingRateImage, (void*)&Hk_ClRSSetShadingRateImage);
     HookSlot(t_clDispatchMesh, l, kClDispatchMesh, (void*)&Hk_ClDispatchMesh);
     l->Release();
 }
@@ -1697,10 +2282,14 @@ static void HookCommandList(void* obj) {
 static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList(ID3D12Device* self, UINT node, D3D12_COMMAND_LIST_TYPE type,
                                                       ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso,
                                                       REFIID riid, void** out) {
-    HRESULT hr = ORIG(t_devCreateCommandList, self, decltype(&Hk_CreateCommandList))(self, node, type, alloc, pso, riid, out);
+    bool skip = IsSkipTokenPso(pso);
+    HRESULT hr = ORIG(t_devCreateCommandList, self, decltype(&Hk_CreateCommandList))(
+        self, node, type, alloc, skip ? nullptr : pso, riid, out);
     if (SUCCEEDED(hr) && out && *out && type != D3D12_COMMAND_LIST_TYPE_COPY) {
         HookCommandList(*out);
-        Cl(*out)->reset(pso);
+        ClState* s = Cl(*out);
+        s->type = type;
+        s->reset(skip ? nullptr : pso, skip);
     }
     return hr;
 }
@@ -1708,7 +2297,12 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList(ID3D12Device* self, UINT n
 static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList1(ID3D12Device4* self, UINT node, D3D12_COMMAND_LIST_TYPE type,
                                                        D3D12_COMMAND_LIST_FLAGS flags, REFIID riid, void** out) {
     HRESULT hr = ORIG(t_devCreateCommandList1, self, decltype(&Hk_CreateCommandList1))(self, node, type, flags, riid, out);
-    if (SUCCEEDED(hr) && out && *out && type != D3D12_COMMAND_LIST_TYPE_COPY) HookCommandList(*out);
+    if (SUCCEEDED(hr) && out && *out && type != D3D12_COMMAND_LIST_TYPE_COPY) {
+        HookCommandList(*out);
+        ClState* s = Cl(*out);
+        s->type = type;
+        s->reset(nullptr, false);
+    }
     return hr;
 }
 
@@ -1776,6 +2370,7 @@ static void HookDevice(void* obj) {
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0));
         D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1));
+        g_waveMin = o1.WaveLaneCountMin;
         D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
         g_native16 = o4.Native16BitShaderOpsSupported ? 1 : 0;
@@ -1783,10 +2378,12 @@ static void HookDevice(void* obj) {
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5));
         D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
+        g_vrsTier = (int)o6.VariableShadingRateTier;
         Log("GPU: shader model %x, native 16-bit ops %d, raytracing tier %x, VRS tier %d, binding tier %d, CR tier %d, ROV %d, wave %u-%u",
             sm.HighestShaderModel, o4.Native16BitShaderOpsSupported, o5.RaytracingTier, o6.VariableShadingRateTier,
             o0.ResourceBindingTier, o0.ConservativeRasterizationTier, o0.ROVsSupported, o1.WaveLaneCountMin,
             o1.WaveLaneCountMax);
+        LoadShaderCaches();
     });
     d->Release();
 }
@@ -1855,6 +2452,8 @@ BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(mod);
         Init(mod);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_log) fflush(g_log);
     }
     return TRUE;
 }

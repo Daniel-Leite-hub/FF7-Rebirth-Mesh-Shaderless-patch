@@ -9,6 +9,7 @@
 *.dxil
 *.cso
 proxy/nullvs.h
+proxy/emptycs.h
 tests/ms_*.h
 tests/ps_*.h
 *.rgba

@@ -2,10 +2,12 @@
 // for GPUs with fixed 64-lane wavefronts (such as AMD Polaris / GCN, e.g. Radeon RX 580).
 //
 //   wavefix scan <in.dxil>
-//   wavefix fix  <in.dxil> <out.dxil>
+//   wavefix fix  <in.dxil> <out.dxil> [target_wave]
 //
 // Uses dxcompiler.dll found next to wavefix.exe (IDxcUtils, IDxcCompiler3, IDxcAssembler, IDxcValidator).
 // No separate dxil.dll is required when using DXC 1.8.2502's dxcompiler.dll.
+// When [target_wave] is supplied (e.g. 64 from the proxy), D3D12CreateDevice is skipped entirely so no
+// secondary D3D12 device is created while the game is running.
 //
 // Safety rule: refuses to rewrite any shader whose disassembled DXIL IR references wave-, quad-, or
 // derivative-dependent intrinsics, because widening the wave size on such shaders would alter results.
@@ -135,10 +137,19 @@ static WaveInfo Inspect(const std::vector<char>& irBytes) {
 
 int main(int argc, char** argv) {
     bool isScan = (argc == 3 && std::strcmp(argv[1], "scan") == 0);
-    bool isFix = (argc == 4 && std::strcmp(argv[1], "fix") == 0);
+    bool isFix = ((argc == 4 || argc == 5) && std::strcmp(argv[1], "fix") == 0);
     if (!isScan && !isFix) {
-        fprintf(stderr, "usage: wavefix scan <in.dxil>\n       wavefix fix  <in.dxil> <out.dxil>\n");
+        fprintf(stderr, "usage: wavefix scan <in.dxil>\n       wavefix fix  <in.dxil> <out.dxil> [target_wave]\n");
         return 2;
+    }
+    UINT cliWave = 0;
+    if (argc == 5) {
+        int w = std::atoi(argv[4]);
+        if (w < 32 || (w & (w - 1)) != 0) {
+            fprintf(stderr, "invalid target_wave: %s\n", argv[4]);
+            return 2;
+        }
+        cliWave = (UINT)w;
     }
     std::string mode(argv[1]);
 
@@ -217,9 +228,9 @@ int main(int argc, char** argv) {
         return 3;
     }
 
-    // Query the active GPU's minimum supported wave lane count; default to 64 (AMD Polaris / GCN).
-    UINT targetWave = 64;
-    {
+    // Use caller-provided wave size if given; otherwise query the active GPU's minimum supported wave lane count.
+    UINT targetWave = cliWave ? cliWave : 64;
+    if (!cliWave) {
         CComPtr<ID3D12Device> dev;
         if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_1, IID_PPV_ARGS(&dev))) && dev) {
             D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
@@ -270,13 +281,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::string tmpPath = std::string(argv[3]) + ".tmp";
     FILE* out = nullptr;
-    if (fopen_s(&out, argv[3], "wb") != 0 || !out) {
-        fprintf(stderr, "cannot write %s\n", argv[3]);
+    if (fopen_s(&out, tmpPath.c_str(), "wb") != 0 || !out) {
+        fprintf(stderr, "cannot write %s\n", tmpPath.c_str());
         return 1;
     }
-    fwrite(container->GetBufferPointer(), 1, container->GetBufferSize(), out);
+    size_t written = fwrite(container->GetBufferPointer(), 1, container->GetBufferSize(), out);
     fclose(out);
+    if (written != container->GetBufferSize() || !MoveFileExA(tmpPath.c_str(), argv[3], MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(tmpPath.c_str());
+        fprintf(stderr, "cannot finalize %s\n", argv[3]);
+        return 1;
+    }
     printf("ok %zu bytes -> %s\n", (size_t)container->GetBufferSize(), argv[3]);
     return 0;
 }

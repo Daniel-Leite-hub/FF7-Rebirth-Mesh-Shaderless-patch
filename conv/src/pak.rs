@@ -176,6 +176,22 @@ pub fn classify(c: &[u8]) -> (Option<u32>, u64) {
     (kind, flags)
 }
 
+/// Declared minimum expected wave lane count from the container's PSV0 runtime info (0 if undeclared).
+pub fn declared_min_wave(c: &[u8]) -> u32 {
+    let rd32 = |at: usize| c.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    for k in 0..rd32(28).unwrap_or(0) as usize {
+        let Some(at) = rd32(32 + 4 * k).map(|a| a as usize) else { break };
+        if c.get(at..at + 4) == Some(b"PSV0") {
+            let psv_sz = rd32(at + 4).unwrap_or(0);
+            let info_sz = rd32(at + 8).unwrap_or(0);
+            if psv_sz >= 28 && info_sz >= 24 && info_sz != u32::MAX {
+                return rd32(at + 28).unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
 /// Walks up from `dir` to the folder that contains the pak (the game root).
 pub fn find_game_root(dir: &Path) -> Option<std::path::PathBuf> {
     dir.ancestors().find(|d| d.join(PAK).is_file()).map(|d| d.to_path_buf())

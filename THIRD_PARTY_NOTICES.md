@@ -39,6 +39,22 @@ dropping the overflow, follows the overflow handling of the index route in
 support for AMD BC-250 / RDNA 1 in Mesa's RADV driver (MIT license), used with the author's permission.
 Only the idea was used; no code from that project is included.
 
+## FF7RebirthLegacyGPUCompat (Agustín Morantes)
+
+Several runtime stability techniques in `proxy/proxy.cpp` (proactive in-memory replacement of repaired
+shaders across PSO creation and `ID3D12PipelineLibrary` loads, returning the emulation scratch buffer to
+`D3D12_RESOURCE_STATE_COMMON` on command-list `Close`, descriptor-heap invalidation tracking, compute
+root-binding retention across consecutive emulated draws, VRS command dropping when `VariableShadingRateTier == 0`,
+and skip-token dummy PSOs for unconvertible pipelines) were adapted from
+[FF7RebirthLegacyGPUCompat](https://github.com/agustinmorantes/FF7RebirthLegacyGPUCompat) by Agustín Morantes,
+licensed under the MIT License:
+
+> MIT License — Copyright (c) 2026 Agustín Morantes. Permission is hereby granted, free of charge, to any
+> person obtaining a copy of this software and associated documentation files (the "Software"), to deal in
+> the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+> publish, distribute, sublicense, and/or sell copies of the Software, subject to the above copyright notice
+> and permission notice.
+
 ## Windows SDK / Direct3D 12
 
 The proxy is built against the Windows SDK headers and forwards to the system `d3d12.dll`.

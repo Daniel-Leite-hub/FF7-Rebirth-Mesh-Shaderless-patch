@@ -26,17 +26,17 @@ Isso gerava **três** incompatibilidades (a primeira já era tratada pelo upstre
 - **`Hk_CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS)`:** além de informar `12_2` (`0xC200`) quando pedido, o hook agora também reporta `12_1` (`0xC100`) quando o jogo consulta `{12_1, 12_0}`, retornando `S_OK` com o maior nível solicitado (`12_2` ou `12_1`).
 - **Diagnóstico em `HookDevice`:** consulta também `D3D12_FEATURE_D3D12_OPTIONS` e `D3D12_FEATURE_D3D12_OPTIONS1` na inicialização, registrando `binding tier`, `CR tier`, `ROV` e `wave <min>-<max>` em `meshemu.log`.
 
-### 2. Reparo automático de `WaveSize(32)` → `WaveSize(64)` (`converter/wavefix.cpp` e `proxy/proxy.cpp`)
+### 2. Precache e reparo automático de `WaveSize(32)` → `WaveSize(64)` (`conv/`, `converter/wavefix.cpp` e `proxy/proxy.cpp`)
 
-- **`converter/wavefix.cpp` (`meshemu\tools\wavefix.exe`):** utilitário C++17 independente que usa o `dxcompiler.dll` já incluído no pacote (`IDxcUtils`, `IDxcCompiler3`, `IDxcAssembler`, `IDxcValidator` — sem precisar de `dxil.dll`):
-  - **Uso em linha de comando:**
-    - `wavefix scan <in.dxil>` — inspeciona o wave size declarado e informa se é seguro reescrever.
-    - `wavefix fix <in.dxil> <out.dxil>` — reescreve o wave size declarado para o `WaveLaneCountMin` da GPU ativa (consultado via `D3D12_FEATURE_D3D12_OPTIONS1`, padrão `64`), remonta e valida/assina o container DXIL.
-  - **Trava de segurança:** inspeciona o LLVM IR desmontado buscando **34 intrínsecos** dependentes de wave, quad ou derivadas (`waveGetLane*`, `waveActive*`, `waveAll`, `waveAny`, `waveReadLane*`, `wavePrefix`, `waveIsFirstLane`, `waveMatch`, `waveMultiPrefix`, `QuadRead*`, `quad*`, `Derivatives`, `derivFine`, `derivCoarse`, `ddx`, `ddy`, `fwidth`). Se encontrar qualquer um deles, recusa a reescrita com código de saída `3` em vez de corromper resultados visuais/matemáticos.
-- **Integração no proxy (`proxy/proxy.cpp`):**
-  - Execução de ferramentas externas unificada em `RunTool(cmd, priority, timeoutMs)` com proteção de timeout (`TerminateProcess` em `WAIT_TIMEOUT`, limite de 30 segundos para o `wavefix.exe`).
-  - Adicionadas `RepairWave64` (salvando shaders corrigidos em `meshemu\cache\wave64\<id>.dxil` e os originais em `meshemu\dump\wave64\<id>.dxil`) e `RepairStreamWave64`.
-  - Em `Hk_CreateComputePipelineState` e `Hk_CreatePipelineState` (pipelines não-mesh), se a criação do pipeline continuar falhando após `lower16`, o proxy aciona o `wavefix.exe` e tenta recriar o PSO com os shaders corrigidos.
+- **Precache nativo em Rust (`conv/src/pak.rs`, `conv/src/ir.rs`, `conv/src/main.rs`):**
+  - `meshemu-conv.exe precache ... --wave64` lê `MinimumExpectedWaveLaneCount` diretamente no chunk `PSV0` de todos os 31.178 shaders do `.pak`, identifica os **64** shaders que declaram `[WaveSize(32)]`, verifica que nenhum dos 34 intrínsecos sensíveis a wave/quad/derivadas está presente e gera os 64 containers `WaveSize(64)` em `meshemu\precache\wave64\` em ~4 segundos (saída byte a byte idêntica ao `wavefix.exe`).
+  - Isso elimina completamente os congelamentos síncronos de ~12 s que aconteciam em cutscenes/novas áreas quando o jogo precisava invocar `wavefix.exe` pela primeira vez.
+- **`converter/wavefix.cpp` (`meshemu\tools\wavefix.exe`):** utilitário C++17 independente mantido para uso manual e fallback sob demanda:
+  - `wavefix scan <in.dxil>` — inspeciona o wave size declarado e informa se é seguro reescrever.
+  - `wavefix fix <in.dxil> <out.dxil> [target_wave]` — quando `target_wave` é informado pelo proxy (`64`), não chama `D3D12CreateDevice`, evitando criar um segundo dispositivo D3D12 no driver com o jogo aberto.
+- **Cache em RAM + `ID3D12PipelineLibrary` + Estabilidade D3D12 (`proxy/proxy.cpp`):**
+  - Shaders reparados (`lower16` e `wave64`) e marcadores negativos (`.blocked`) são indexados em RAM na inicialização e substituídos proativamente **antes** de chamar `Create*PipelineState` e `ID3D12PipelineLibrary::Load*`, eliminando I/O de disco repetido e permitindo que o cache de PSOs da UE4 funcione com os shaders corrigidos.
+  - Técnicas de estabilidade adaptadas do projeto [FF7RebirthLegacyGPUCompat](https://github.com/agustinmorantes/FF7RebirthLegacyGPUCompat) (MIT): barreira `Close() -> COMMON` no buffer `scratch` em listas `DIRECT`, rastreamento de `SetDescriptorHeaps`, retenção de bindings de compute (`BindEmuCompute`) entre chamadas consecutivas, descarte de VRS quando `VRS tier == 0` e PSO *skip-token* seguro (`emptycs.hlsl`) para pipelines irrecuperáveis (como os 7 `ReflectionEnvironmentCS` que usam matemática `half` nativa).
 
 ### 3. Build e empacotamento (`converter/build.cmd`, `build.ps1`, `VERSION`)
 
@@ -50,14 +50,15 @@ Isso gerava **três** incompatibilidades (a primeira já era tratada pelo upstre
 Testado em **AMD Radeon RX 580** (Windows, driver `31.0.21927.6001`):
 
 - Criação do dispositivo D3D12 concluída com sucesso via fallback `12_2 -> 12_1 -> 12_0` (`0x00000000`).
-- Precache converte **2.639** *mesh shaders* em modo VS + **4** shaders 16-bit rebaixados direto do `.pak` (`701` convertidos por par sob demanda).
-- **10** shaders do jogo declarados como `WaveSize(32)` encontrados em gameplay foram identificados como seguros, reescritos de `!{i32 32}` para `!{i32 64}`, reassinados, cacheados em `meshemu\cache\wave64\` e aceitos pelo driver AMD (`-> 00000000`).
+- Precache converte **2.639** *mesh shaders* em modo VS + **4** shaders 16-bit rebaixados + **todos os 64 shaders `WaveSize(32)`** (`0` wave-sensíveis) direto do `.pak` (`701` *mesh shaders* convertidos por par sob demanda).
+- Todos os **5 modos** do harness de validação D3D12 (`direct`, `indirect`, `indirect3`, `multi`, `batch`) renderizam na RX 580 com cobertura idêntica à referência WARP (`51044 / 51044` pixels cobertos, `0` pixels divergindo > `2/255`).
 - Mais de **9,6 milhões** de chamadas `ExecuteIndirect(DispatchMesh)` emuladas em uma única sessão de jogo com `skipped: 0`.
-- O `wavefix.exe` recompilado a partir deste repositório foi verificado como **10/10 idêntico byte a byte** aos 10 shaders gerados durante o jogo.
+- Tanto `meshemu-conv.exe --wave64` quanto `wavefix.exe` foram verificados como **10/10 idênticos byte a byte** aos shaders gerados durante o jogo.
 
 ### Configurações recomendadas para RX 580 (4 GB / 8 GB)
 
+- **Armazenamento:** SSD (preferencialmente NVMe) para evitar pausas de streaming do DirectStorage em cutscenes.
 - **Resolução:** `1280×720` (ou `1080p` com escala de resolução reduzida).
 - **Sombras:** Baixo (`sg.ShadowQuality=0`).
 - **Texturas / Malha Esquelética:** Baixo–Médio (`sg.TextureQuality=1`, `sg.SkeletalMeshQuality=1`), especialmente em modelos de 4 GB de VRAM (o buffer de emulação ocupa ~256 MB).
-- **VSync / Limite de FPS:** desativado ou travado em 30/60 FPS conforme preferência.
+- **Limite de FPS:** travado em **60 FPS** (ou 30/40 FPS) em vez de ilimitado (`FrameRateLimit=60.000000`), evitando dessincronia e congelamentos de timeline em cutscenes.

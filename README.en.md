@@ -11,7 +11,7 @@ start on older GPUs. This patch is a drop-in `d3d12.dll` that sits next to the g
 support to the game and translates every mesh shader draw into compute and vertex shader work that older GPUs
 can run. The game's files are not modified.
 
-> **Status: v0.3.1-beta-rx580.1.** Upstream tested on NVIDIA TITAN V (Volta) and NVIDIA Quadro P1000 (Pascal).
+> **Status: v0.3.1-beta-rx580.2.** Upstream tested on NVIDIA TITAN V (Volta) and NVIDIA Quadro P1000 (Pascal).
 > This fork has been tested on an **AMD Radeon RX 580 (Polaris / GCN, Feature Level `12_0`, fixed Wave64, no native 16-bit shader math)**.
 > Other Polaris / GCN GPUs (RX 470/480/570/590) and Feature Level `12_0`/`12_1` cards meeting the requirements below should also work.
 
@@ -29,7 +29,7 @@ can run. The game's files are not modified.
 
 ## Install
 
-1. Download `FF7R-Mesh-Shaderless-patch-0.3.1-beta-rx580.1.zip` from [Releases](../../releases) and close the game.
+1. Download `FF7R-Mesh-Shaderless-patch-0.3.1-beta-rx580.2.zip` from [Releases](../../releases) and close the game.
 2. Open the game folder. In Steam: right-click FINAL FANTASY VII REBIRTH → **Manage** → **Browse local
    files**. It is the folder that has `End`, `Engine` and `ff7rebirth.exe`.
 3. Open the zip and drag its **`End`** folder into the game folder. Let Windows merge the folders and
@@ -46,7 +46,8 @@ Close the game and delete `End\Binaries\Win64\d3d12.dll` and the `End\Binaries\W
 ## How it works
 
 - **Capability spoofing:** when the GPU refuses feature level `12_2` (or `12_1` on Feature Level `12_0` GPUs such as AMD Polaris / RX 580), the device falls back `12_2 -> 12_1 -> 12_0`, and the game is told `12_2` / `12_1` and mesh shader tier 1 are available.
-- **Wave-size repair for fixed-Wave64 GPUs** (`converter/wavefix.cpp` → `meshemu\tools\wavefix.exe`): some SM 6.6 game shaders declare `[WaveSize(32)]` without using wave-, quad-, or derivative-sensitive intrinsics. On fixed-Wave64 GPUs (such as AMD RX 580, `wave 64-64`), the driver rejects those pipelines. When pipeline creation fails after 16-bit lowering, the proxy runs `wavefix.exe`, verifies safety against 34 wave/quad/derivative intrinsics, rewrites the wave-size metadata to the GPU's `WaveLaneCountMin` (`64`), re-validates/signs the DXIL, caches it in `meshemu\cache\wave64\`, and retries.
+- **Wave-size precache & proactive RAM cache for fixed-Wave64 GPUs** (`conv/` + `converter/wavefix.cpp` + `proxy/proxy.cpp`): all **64** SM 6.6 game shaders in `pakchunk0-WindowsNoEditor.pak` that declare `[WaveSize(32)]` are verified free of 34 wave/quad/derivative intrinsics, rewritten to `WaveSize(64)` ahead of time during `meshemu-conv.exe precache --wave64` (`precache\wave64\`), preloaded into RAM at startup, and swapped proactively across PSO creation and `ID3D12PipelineLibrary` loads — eliminating 12-second on-demand shader-repair stalls during cutscenes.
+- **D3D12 runtime stability hardening** (adapted from `FF7RebirthLegacyGPUCompat`, MIT): returns the scratch buffer to `COMMON` on command-list `Close`, tracks `SetDescriptorHeaps` invalidation, retains compute root bindings across consecutive emulated draws, drops unsupported VRS calls when `VRS tier == 0`, and substitutes a safe skip-token PSO for unconvertible pipelines.
 - **Shader conversion, 16-bit lowering & draw translation:** inherited from upstream `v0.3.1-beta` (`conv/meshemu-conv.exe` + `proxy/proxy.cpp`). See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Building from source
