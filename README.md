@@ -1,5 +1,8 @@
-# FF7:Rebirth Mesh-Shaderless patch
-# Initially made by JamieTheAnything with assistance with Claude, any further commits/merges/Forks should be made and authored by people. 
+# FF7:Rebirth Mesh-Shaderless patch (AMD RX 580 / Polaris Fork)
+# Initially made by JamieTheAnything with assistance with Claude, any further commits/merges/Forks should be made and authored by people.
+
+> **PT-BR:** Veja o guia de instalação em português em [README.pt-BR.md](README.pt-BR.md).  
+> **Fork notes:** This fork extends [JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch](https://github.com/JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch) (`v0.3.1-beta`) with **DirectX 12 Feature Level `12_0`** support and automatic **`WaveSize(32)` → `WaveSize(64)`** shader repair (`wavefix.exe`) for **AMD Polaris / GCN** GPUs such as the **Radeon RX 580**. See [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md) for full technical details.
 
 Play **FINAL FANTASY VII REBIRTH** (PC) on a DirectX 12 GPU **without mesh shader support**.
 
@@ -8,10 +11,9 @@ start on older GPUs. This patch is a drop-in `d3d12.dll` that sits next to the g
 support to the game and translates every mesh shader draw into compute and vertex shader work that older GPUs
 can run. The game's files are not modified.
 
-> **Status: v0.3.1 beta.** Tested on an NVIDIA TITAN V (Volta) and an NVIDIA Quadro P1000 (Pascal). Since
-> v0.2.0 the patch also works on GPUs without native 16-bit shader math, such as Pascal; older generations
-> should benefit too but are untested. Other GPUs that meet the requirements below should work in principle.
-> Reports are welcome in the issues.
+> **Status: v0.3.1-beta-rx580.1.** Upstream tested on NVIDIA TITAN V (Volta) and NVIDIA Quadro P1000 (Pascal).
+> This fork has been tested on an **AMD Radeon RX 580 (Polaris / GCN, Feature Level `12_0`, fixed Wave64, no native 16-bit shader math)**.
+> Other Polaris / GCN GPUs (RX 470/480/570/590) and Feature Level `12_0`/`12_1` cards meeting the requirements below should also work.
 
 ## Requirements
 
@@ -21,8 +23,8 @@ can run. The game's files are not modified.
 - Windows 11, or Windows 10 version 22H2, 64-bit, and the Steam or Epic PC version of FINAL FANTASY VII
   REBIRTH. Older Windows 10 releases (1909 and earlier) have a D3D12 runtime that predates DX12 Ultimate and
   fail at startup with `CreateCommandSignature ... E_INVALIDARG`.
-- A DirectX 12 GPU with **feature level 12_1**, **Shader Model 6.6** and **resource binding tier 3**, with a
-  current driver. The patch only fills in mesh shaders: if the game needs another feature your GPU lacks, it
+- A DirectX 12 GPU with **feature level 12_0 or higher** (`12_0` supported in this fork; upstream required `12_1`), **Shader Model 6.6** and **resource binding tier 3**, with a
+  current driver. The patch fills in mesh shaders, native 16-bit typed loads, and safe `WaveSize(32)` → `WaveSize(64)` metadata repair: if the game needs another feature your GPU lacks, it
   will still not run.
 - About **300 MB of VRAM** on top of what the game uses (the patch's working buffer). A 4 GB card runs the
   game at the lowest settings, with little memory to spare.
@@ -107,8 +109,9 @@ rendering. Tips:
 
 ## How it works
 
-- **Capability spoofing:** when the GPU refuses feature level 12_2, the device is created at 12_1, and the
-  game is told 12_2 and mesh shader tier 1 are available.
+- **Capability spoofing:** when the GPU refuses feature level 12_2 (or 12_1 on Feature Level 12_0 GPUs such as AMD Polaris / RX 580), the device falls back `12_2 -> 12_1 -> 12_0`, and the
+  game is told 12_2 / 12_1 and mesh shader tier 1 are available.
+- **Wave-size repair for fixed-Wave64 GPUs** (`converter/wavefix.cpp` → `meshemu\tools\wavefix.exe`): some SM 6.6 game shaders declare `[WaveSize(32)]` even though they do not use wave-, quad-, or derivative-sensitive intrinsics. On fixed-Wave64 GPUs (such as AMD RX 580, `wave 64-64`), the driver rejects those pipelines. When pipeline creation fails after 16-bit lowering, the proxy runs `wavefix.exe`, which disassembles the DXIL via the bundled `dxcompiler.dll`, verifies that none of the 34 wave/quad/derivative intrinsics are present, rewrites the declared wave size to match the GPU's `WaveLaneCountMin` (`64`), re-validates/signs the DXIL, caches it in `meshemu\cache\wave64\`, and retries. See [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md).
 - **Shader conversion** (`conv/`, `meshemu-conv.exe`, a self-contained Rust port of `converter/convert.py`
   with identical output): mesh shaders are rewritten at the DXIL level and re-signed with Microsoft's
   validator. The game's mesh shaders compute vertex t and primitive t in thread t without sharing data
@@ -140,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 This downloads the pinned DXC release into `third_party\dxc`, builds `proxy\d3d12.dll`,
-`conv\target\release\meshemu-conv.exe` and `converter\dxasm.exe`, and writes the drag-and-drop release zip
+`conv\target\release\meshemu-conv.exe`, `converter\dxasm.exe` and `converter\wavefix.exe`, and writes the drag-and-drop release zip
 to `dist\`. The package folder `dist\<name>` also has `install.ps1` and `uninstall.ps1`, which find the
 game, keep another mod's `d3d12.dll` as `d3d12.dll.meshemu-backup` and put it back on uninstall.
 `converter/convert.py` stays as the reference implementation: the proxy uses it when `meshemu-conv.exe` is
