@@ -549,6 +549,33 @@ static bool HaveConvExe() {
     return GetFileAttributesW((g_dir + L"tools\\meshemu-conv.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// Runs an external tool with output appended to convert.log. Returns exit code (~0u if it could not run or timed out).
+static DWORD RunTool(std::wstring cmd, DWORD priority, DWORD timeoutMs = INFINITE) {
+    std::wstring tools = g_dir + L"tools\\";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = logf;
+    PROCESS_INFORMATION pi = {};
+    DWORD code = ~0u;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | priority, nullptr, tools.c_str(),
+                       &si, &pi)) {
+        if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
+            Log("tool timed out after %lu ms: %ls", timeoutMs, cmd.c_str());
+            TerminateProcess(pi.hProcess, ~0u);
+        }
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        Log("could not start a tool (%lu): %ls", GetLastError(), cmd.c_str());
+    }
+    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
+    return code;
+}
+
 // Runs the converter with output appended to convert.log: tools\meshemu-conv.exe <args>, or without it
 // `python -I tools\convert.py <args>` (same arguments). Returns the exit code (~0u if it could not run).
 static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
@@ -564,25 +591,7 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
         }
         cmd = L"python -I \"" + script + L"\" " + args;
     }
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    STARTUPINFOW si = {sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = logf;
-    PROCESS_INFORMATION pi = {};
-    DWORD code = ~0u;
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | priority, nullptr, tools.c_str(),
-                       &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else {
-        Log("could not start the converter (%lu): %ls", GetLastError(), cmd.c_str());
-    }
-    if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
-    return code;
+    return RunTool(std::move(cmd), priority);
 }
 
 static void RunConverter() {
@@ -621,6 +630,35 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     bool ok = RunConvertTool(L"--lower16 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
               ReadFileBytes(dst, out);
     Log("lowered native 16-bit shader %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "FAILED, see convert.log",
+        (unsigned long long)(GetTickCount64() - t0));
+    return ok;
+}
+
+// --- Wave-size repair for fixed-Wave64 GPUs (e.g. AMD Polaris / GCN, RX 580) ---------------------
+// Some SM 6.6 game shaders declare [WaveSize(32)] without actually using wave/quad/derivative ops.
+// Fixed-Wave64 drivers reject those pipelines; tools\wavefix.exe verifies safety and rewrites the
+// wave-size metadata to match the active GPU (64 on Polaris), caching results in cache\wave64\.
+static std::mutex g_wave64Mu;
+
+static bool RepairWave64(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+    std::lock_guard<std::mutex> lk(g_wave64Mu);
+    std::string id = ShaderId(bc);
+    std::wstring dst = g_dir + L"cache\\wave64\\" + Widen(id) + L".dxil";
+    if (ReadFileBytes(dst, out)) return true;
+    std::wstring tool = g_dir + L"tools\\wavefix.exe";
+    if (GetFileAttributesW(tool.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_N(1, "no tools\\wavefix.exe next to the proxy; wave-size repair disabled");
+        return false;
+    }
+    CreateDirectoryW((g_dir + L"cache\\wave64").c_str(), nullptr);
+    CreateDirectoryW((g_dir + L"dump\\wave64").c_str(), nullptr);
+    std::wstring src = g_dir + L"dump\\wave64\\" + Widen(id) + L".dxil";
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES)
+        WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
+    ULONGLONG t0 = GetTickCount64();
+    std::wstring cmd = L"\"" + tool + L"\" fix \"" + src + L"\" \"" + dst + L"\"";
+    bool ok = RunTool(std::move(cmd), NORMAL_PRIORITY_CLASS, 30000) == 0 && ReadFileBytes(dst, out);
+    Log("wave-size repair %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "not applicable or failed, see convert.log",
         (unsigned long long)(GetTickCount64() - t0));
     return ok;
 }
@@ -839,6 +877,34 @@ static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<st
     return any;
 }
 
+// Rebuilds a pipeline state stream with any WaveSize(32) shaders safely rewritten for the GPU's wave width.
+static bool RepairStreamWave64(const StreamView& sv, StreamBuilder& b, std::vector<std::vector<char>>& keep) {
+    bool any = false;
+    keep.reserve(16);
+    for (auto& it : sv.items) {
+        switch (it.type) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
+            auto bc = &((const SubObj<D3D12_SHADER_BYTECODE>*)it.ptr)->inner;
+            if (bc->pShaderBytecode && bc->BytecodeLength) {
+                keep.emplace_back();
+                if (RepairWave64(*bc, keep.back())) {
+                    b.add(it.type, D3D12_SHADER_BYTECODE{keep.back().data(), keep.back().size()});
+                    any = true;
+                    continue;
+                }
+                keep.pop_back();
+            }
+            break;
+        }
+        default: break;
+        }
+        b.raw(it.ptr, it.size);
+    }
+    return any;
+}
+
 static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
                                                                 REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_CreateGraphicsPipelineState));
@@ -882,6 +948,14 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateComputePipelineState(ID3D12Device* sel
             LOG_N(300, "compute pipeline retried with a 16-bit-lowered shader -> %08x", hr);
             if (SUCCEEDED(hr)) return hr;
         }
+        std::vector<char> wave;
+        if (d->CS.pShaderBytecode && d->CS.BytecodeLength && RepairWave64(d->CS, wave)) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
+            nd.CS = {wave.data(), wave.size()};
+            hr = orig(self, &nd, riid, out);
+            LOG_N(300, "compute pipeline retried with a wave-size-repaired shader -> %08x", hr);
+            if (SUCCEEDED(hr)) return hr;
+        }
         std::string line;
         ReportFailedShader(line, "cs", &d->CS);
         LOG_N(300, "compute pipeline creation failed %08x:%s", hr, line.c_str());
@@ -907,6 +981,14 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
                 auto nd = b.desc();
                 HRESULT hr2 = orig(self, &nd, riid, out);
                 LOG_N(300, "game pipeline retried with 16-bit-lowered shaders -> %08x", hr2);
+                if (SUCCEEDED(hr2)) return hr2;
+            }
+            StreamBuilder wb;
+            std::vector<std::vector<char>> wkeep;
+            if (RepairStreamWave64(sv, wb, wkeep)) {
+                auto nd = wb.desc();
+                HRESULT hr2 = orig(self, &nd, riid, out);
+                LOG_N(300, "game pipeline retried with wave-size-repaired shaders -> %08x", hr2);
                 if (SUCCEEDED(hr2)) return hr2;
             }
             ReportFailedStream(sv, hr);
@@ -1630,11 +1712,11 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList1(ID3D12Device4* self, UINT
     return hr;
 }
 
-// Set once a feature level 12_2 device request had to be served at 12_1 (no DX12 Ultimate hardware).
+// Set once a feature level 12_2 or 12_1 device request had to be served at a lower level (e.g. 12_0 on Polaris/GCN).
 static std::atomic<bool> g_spoof122{false};
 
-// Report what the game needs to pick its mesh shader path: mesh shader tier 1 (emulated) and, on 12_1
-// hardware, feature level 12_2. This replaces patching ff7rebirth_.exe.
+// Report what the game needs to pick its mesh shader path: mesh shader tier 1 (emulated) and, on 12_1 or 12_0
+// hardware, feature level 12_2 / 12_1. This replaces patching ff7rebirth_.exe.
 static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D12_FEATURE f, void* data, UINT size) {
     HRESULT hr = ORIG(t_devCheckFeatureSupport, self, decltype(&Hk_CheckFeatureSupport))(self, f, data, size);
     if (f == D3D12_FEATURE_D3D12_OPTIONS7 && SUCCEEDED(hr) && size >= sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7)) {
@@ -1647,12 +1729,15 @@ static HRESULT STDMETHODCALLTYPE Hk_CheckFeatureSupport(ID3D12Device* self, D3D1
     if (f == D3D12_FEATURE_FEATURE_LEVELS && g_spoof122 && size >= sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) {
         auto fl = (D3D12_FEATURE_DATA_FEATURE_LEVELS*)data;
         D3D_FEATURE_LEVEL best = SUCCEEDED(hr) ? fl->MaxSupportedFeatureLevel : (D3D_FEATURE_LEVEL)0;
-        for (UINT i = 0; i < fl->NumFeatureLevels; i++)
+        for (UINT i = 0; i < fl->NumFeatureLevels; i++) {
             if (fl->pFeatureLevelsRequested[i] == D3D_FEATURE_LEVEL_12_2 && best < D3D_FEATURE_LEVEL_12_2)
                 best = D3D_FEATURE_LEVEL_12_2;
-        if (best == D3D_FEATURE_LEVEL_12_2) {
+            else if (fl->pFeatureLevelsRequested[i] == D3D_FEATURE_LEVEL_12_1 && best < D3D_FEATURE_LEVEL_12_1)
+                best = D3D_FEATURE_LEVEL_12_1;
+        }
+        if (best >= D3D_FEATURE_LEVEL_12_1) {
             fl->MaxSupportedFeatureLevel = best;
-            LOG_N(5, "CheckFeatureSupport(FEATURE_LEVELS): reporting 12_2 (was %08x)", hr);
+            LOG_N(5, "CheckFeatureSupport(FEATURE_LEVELS): reporting %x (was %08x)", best, hr);
             hr = S_OK;
         }
     }
@@ -1687,6 +1772,10 @@ static void HookDevice(void* obj) {
         if (sm.HighestShaderModel < D3D_SHADER_MODEL_6_6)
             Log("WARNING: shader model %x < 6.6; the game and the patch need 6.6 (Windows 10 too old, or the game's "
                 "D3D12 Agility SDK did not load)", sm.HighestShaderModel);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS o0 = {};
+        d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o0, sizeof(o0));
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
+        d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1));
         D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
         g_native16 = o4.Native16BitShaderOpsSupported ? 1 : 0;
@@ -1694,25 +1783,34 @@ static void HookDevice(void* obj) {
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5));
         D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof(o6));
-        Log("GPU: shader model %x, native 16-bit ops %d, raytracing tier %x, VRS tier %d", sm.HighestShaderModel,
-            o4.Native16BitShaderOpsSupported, o5.RaytracingTier, o6.VariableShadingRateTier);
+        Log("GPU: shader model %x, native 16-bit ops %d, raytracing tier %x, VRS tier %d, binding tier %d, CR tier %d, ROV %d, wave %u-%u",
+            sm.HighestShaderModel, o4.Native16BitShaderOpsSupported, o5.RaytracingTier, o6.VariableShadingRateTier,
+            o0.ResourceBindingTier, o0.ConservativeRasterizationTier, o0.ROVsSupported, o1.WaveLaneCountMin,
+            o1.WaveLaneCountMax);
     });
     d->Release();
 }
 
 extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** out) {
     HRESULT hr = g_realCreateDevice(adapter, fl, riid, out);
-    if (FAILED(hr) && fl == D3D_FEATURE_LEVEL_12_2) {
-        // DX12 Ultimate requested on 12_1 hardware: the only 12_2 feature the game cannot do without is
-        // mesh shaders, which we emulate.
-        HRESULT hr121 = g_realCreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, riid, out);
-        LOG_N(20, "D3D12CreateDevice(12_2) failed %08x, retried at 12_1 -> %08x", hr, hr121);
-        if (hr == E_INVALIDARG)
-            LOG_N(1, "WARNING: the D3D12 runtime does not know feature level 12_2. Windows is older than 10 version 2004 "
-                     "or the game's D3D12 Agility SDK did not load; update Windows");
-        if (SUCCEEDED(hr121)) {
+    if (FAILED(hr) && (fl == D3D_FEATURE_LEVEL_12_2 || fl == D3D_FEATURE_LEVEL_12_1)) {
+        // DX12 Ultimate / 12_1 requested on 12_1 or 12_0 hardware (e.g. AMD Polaris / GCN RX 580):
+        // step down 12_2 -> 12_1 -> 12_0 and spoof capability queries.
+        HRESULT hrRetry = E_FAIL;
+        if (fl == D3D_FEATURE_LEVEL_12_2) {
+            hrRetry = g_realCreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, riid, out);
+            LOG_N(20, "D3D12CreateDevice(12_2) failed %08x, retried at 12_1 -> %08x", hr, hrRetry);
+            if (hr == E_INVALIDARG)
+                LOG_N(1, "WARNING: the D3D12 runtime does not know feature level 12_2. Windows is older than 10 version 2004 "
+                         "or the game's D3D12 Agility SDK did not load; update Windows");
+        }
+        if (FAILED(hrRetry)) {
+            hrRetry = g_realCreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, riid, out);
+            LOG_N(20, "D3D12CreateDevice(%x) failed %08x, retried at 12_0 -> %08x", fl, hr, hrRetry);
+        }
+        if (SUCCEEDED(hrRetry)) {
             g_spoof122 = true;
-            hr = hr121;
+            hr = hrRetry;
         }
     }
     LOG_N(20, "D3D12CreateDevice(fl=%x, out=%p) -> %08x", fl, out, hr);

@@ -7,9 +7,9 @@
 #
 # Needs Visual Studio 2022+ with "Desktop development with C++" (x64 tools, Windows SDK), Rust (cargo, the
 # x86_64-pc-windows-msvc target) and Python 3.8+ (build and test scripts only; players do not need it).
-# Output: proxy\d3d12.dll, conv\target\release\meshemu-conv.exe, converter\dxasm.exe (+ DXC copied next to
-# convert.py for tests\run.sh), and dist\FF7R-Mesh-Shaderless-patch-<version>.zip: a drag-and-drop package
-# (End\Binaries\Win64\...) with the official DXC release's dxcompiler.dll bundled. The unzipped package
+# Output: proxy\d3d12.dll, conv\target\release\meshemu-conv.exe, converter\dxasm.exe, converter\wavefix.exe
+# (+ DXC copied next to convert.py for tests\run.sh), and dist\FF7R-Mesh-Shaderless-patch-<version>.zip:
+# a drag-and-drop package (End\Binaries\Win64\...) with the official DXC release's dxcompiler.dll bundled. The unzipped package
 # folder also has install.ps1 / uninstall.ps1 for a scripted install.
 param([string]$DxcDir)
 $ErrorActionPreference = 'Stop'
@@ -48,10 +48,10 @@ Copy-Item (Join-Path $root 'proxy\d3d12.dll') $win64
 # The installer's mark for "this d3d12.dll is ours" (install.ps1 / uninstall.ps1), so they work after a
 # drag-and-drop install too.
 (Get-FileHash (Join-Path $win64 'd3d12.dll') -Algorithm SHA256).Hash | Set-Content (Join-Path $meshemu 'installed-dll.sha256')
-Copy-Item (Join-Path $root 'conv\target\release\meshemu-conv.exe'), (Join-Path $dxcRel 'dxcompiler.dll') $tools
+Copy-Item (Join-Path $root 'conv\target\release\meshemu-conv.exe'), (Join-Path $root 'converter\wavefix.exe'), (Join-Path $dxcRel 'dxcompiler.dll') $tools
 Copy-Item (Join-Path $dxcRel 'LICENSE-*.txt') (Join-Path $tools 'dxc-licenses')
 Copy-Item (Join-Path $root 'conv\THIRD_PARTY_LICENSES.txt') (Join-Path $tools 'meshemu-conv-licenses.txt')
-foreach ($f in 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md') { Copy-Item (Join-Path $root $f) $meshemu }
+foreach ($f in 'README.md', 'README.pt-BR.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md') { Copy-Item (Join-Path $root $f) $meshemu }
 # Optional scripted install from the package folder (not in the zip).
 foreach ($f in 'install.ps1', 'uninstall.ps1', 'find-game.ps1') { Copy-Item (Join-Path $root $f) $out }
 
