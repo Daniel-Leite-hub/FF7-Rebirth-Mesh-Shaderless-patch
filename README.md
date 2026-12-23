@@ -1,165 +1,109 @@
-# FF7:Rebirth Mesh-Shaderless patch (AMD RX 580 / Polaris Fork)
-# Initially made by JamieTheAnything with assistance with Claude, any further commits/merges/Forks should be made and authored by people.
+# FF7:Rebirth Mesh-Shaderless Patch — Fork para AMD RX 580 (Polaris / GCN)
 
-> **PT-BR:** Veja o guia de instalação em português em [README.pt-BR.md](README.pt-BR.md).  
-> **Fork notes:** This fork extends [JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch](https://github.com/JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch) (`v0.3.1-beta`) with **DirectX 12 Feature Level `12_0`** support and automatic **`WaveSize(32)` → `WaveSize(64)`** shader repair (`wavefix.exe`) for **AMD Polaris / GCN** GPUs such as the **Radeon RX 580**. See [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md) for full technical details.
+> **Idioma:** Português (Brasil) | [English (README.en.md)](README.en.md)  
+> **Projeto original:** [JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch](https://github.com/JimmyMcThiccus/FF7-Rebirth-Mesh-Shaderless-patch) (`v0.3.1-beta`), inicialmente criado por *JamieTheAnything*.  
+> **Detalhes técnicos das modificações:** [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md)
 
-Play **FINAL FANTASY VII REBIRTH** (PC) on a DirectX 12 GPU **without mesh shader support**.
+Jogue **FINAL FANTASY VII REBIRTH (PC)** em placas de vídeo DirectX 12 **sem suporte a Mesh Shaders** — incluindo placas **AMD Polaris / GCN** como a **Radeon RX 580** (DirectX 12 Feature Level `12_0` + Wave64 fixo).
 
-The PC version requires DirectX 12 Ultimate because it draws its geometry with mesh shaders, and refuses to
-start on older GPUs. This patch is a drop-in `d3d12.dll` that sits next to the game. It reports mesh shader
-support to the game and translates every mesh shader draw into compute and vertex shader work that older GPUs
-can run. The game's files are not modified.
+A versão de PC exige DirectX 12 Ultimate porque renderiza sua geometria usando *mesh shaders*, impedindo o jogo de abrir em GPUs mais antigas. Este patch é uma `d3d12.dll` *drop-in* colocada na pasta do jogo: ela informa suporte a *mesh shaders* ao jogo e traduz cada chamada de desenho em *compute shaders* + *vertex shaders* compatíveis com placas antigas. **Nenhum arquivo original do jogo é modificado.**
 
-> **Status: v0.3.1-beta-rx580.1.** Upstream tested on NVIDIA TITAN V (Volta) and NVIDIA Quadro P1000 (Pascal).
-> This fork has been tested on an **AMD Radeon RX 580 (Polaris / GCN, Feature Level `12_0`, fixed Wave64, no native 16-bit shader math)**.
-> Other Polaris / GCN GPUs (RX 470/480/570/590) and Feature Level `12_0`/`12_1` cards meeting the requirements below should also work.
+> **Status: v0.3.1-beta-rx580.1.**  
+> Testado na **AMD Radeon RX 580** (Polaris / GCN, Feature Level `12_0`, Wave64 fixo, sem matemática nativa de 16-bit).  
+> O projeto original também foi testado em NVIDIA TITAN V (Volta) e NVIDIA Quadro P1000 (Pascal). Outras GPUs AMD Polaris/GCN (RX 470, RX 480, RX 570, RX 590) e placas Feature Level `12_0`/`12_1` que atendam aos requisitos abaixo também devem funcionar.
 
-## Requirements
+---
 
+## O que este fork adiciona em relação ao mod original
 
-- Linux is also supported as well however distro-distro compatibility may very, double check the issues/community to make sure
+O mod original (`v0.3.1-beta`) foi feito para GPUs com **Feature Level `12_1`** e suporte a **Wave32** (como NVIDIA Pascal/Volta). A **RX 580** possui duas limitações extras que impediam o jogo de abrir:
 
-- Windows 11, or Windows 10 version 22H2, 64-bit, and the Steam or Epic PC version of FINAL FANTASY VII
-  REBIRTH. Older Windows 10 releases (1909 and earlier) have a D3D12 runtime that predates DX12 Ultimate and
-  fail at startup with `CreateCommandSignature ... E_INVALIDARG`.
-- A DirectX 12 GPU with **feature level 12_0 or higher** (`12_0` supported in this fork; upstream required `12_1`), **Shader Model 6.6** and **resource binding tier 3**, with a
-  current driver. The patch fills in mesh shaders, native 16-bit typed loads, and safe `WaveSize(32)` → `WaveSize(64)` metadata repair: if the game needs another feature your GPU lacks, it
-  will still not run.
-- About **300 MB of VRAM** on top of what the game uses (the patch's working buffer). A 4 GB card runs the
-  game at the lowest settings, with little memory to spare.
+1. **Fallback para DirectX 12 Feature Level `12_0` + spoofing de `12_1` e `12_2`** (`proxy/proxy.cpp`): quando o driver recusa `12_2` e `12_1`, o proxy cria o dispositivo em `12_0` e informa ao jogo suporte a `12_2`/`12_1` e `MeshShaderTier 1`.
+2. **Reparo automático de shaders `WaveSize(32)` → `WaveSize(64)`** (`converter/wavefix.cpp` → `wavefix.exe`): quando o driver AMD rejeita um shader SM 6.6 do jogo que declara `[WaveSize(32)]`, o proxy aciona o `wavefix.exe`, que desmonta o DXIL com o `dxcompiler.dll` incluso, verifica se não há nenhuma das 34 instruções dependentes da largura da wave (recusando se não for seguro), altera os metadados para `64`, reassina o shader e salva em cache (`meshemu\cache\wave64\`).
+3. **Timeout seguro e diagnóstico estendido da GPU:** timeout de 30 segundos na execução de ferramentas externas e log detalhado dos recursos da GPU (`binding tier`, `CR tier`, `ROV` e `wave 64-64`).
 
-## Install
+---
 
-1. Download `FF7R-Mesh-Shaderless-patch-<version>.zip` from [Releases](../../releases) and close the game.
-2. Open the game folder. In Steam: right-click FINAL FANTASY VII REBIRTH → **Manage** → **Browse local
-   files**. It is the folder that has `End`, `Engine` and `ff7rebirth.exe`.
-3. Open the zip and drag its **`End`** folder into the game folder. Let Windows merge the folders and
-   replace the files when it asks.
-4. Start the game normally.
+## Requisitos
 
-That puts `d3d12.dll` and a `meshemu` folder (the shader converter, the DirectX Shader Compiler DLL it uses,
-and these docs) in `End\Binaries\Win64`. Nothing else is needed: no Python, no download, no script. To
-update, do the same with the new zip.
+- **Windows 11** ou **Windows 10 versão 22H2 (64-bit)** com a versão PC (Steam ou Epic) de FINAL FANTASY VII REBIRTH. Versões antigas do Windows 10 (1909 ou anteriores) possuem um runtime D3D12 anterior ao DX12 Ultimate e falham na inicialização.
+- **GPU DirectX 12** com **Feature Level `12_0` ou superior**, **Shader Model 6.6+** e **Resource Binding Tier 3**, com o driver mais recente disponível.
+- Cerca de **300 MB de VRAM** adicionais além do uso normal do jogo (buffer de trabalho de 256 MB do patch). Em placas de 4 GB, use texturas e sombras no mínimo.
+- Linux (via Proton/Wine) também é suportado pelo projeto base, mas a compatibilidade varia conforme a distro/driver.
 
-**Another mod's `d3d12.dll`:** the patch has to be `End\Binaries\Win64\d3d12.dll`, so step 3 replaces any
-other `d3d12.dll` there (for example a feature-level spoof, which the patch already does itself). Move it
-somewhere safe first if you want it back later.
+---
 
-**First launch:** on the first launch, and after a game update, the patch reads the game's mesh shaders from
-its pak file and converts them in the background. This takes seconds to about a minute, depending on the CPU;
-geometry missing meanwhile appears without a restart. Later launches skip this. Converted shaders are cached
-in `<game>\End\Binaries\Win64\meshemu\precache` and `meshemu\cache`.
+## Como instalar (arrastar e soltar)
 
-## Uninstall
+1. Baixe `FF7R-Mesh-Shaderless-patch-0.3.1-beta-rx580.1.zip` na aba [Releases](../../releases) e feche o jogo.
+2. Abra a pasta raiz do **FINAL FANTASY VII REBIRTH** (a pasta que contém `End`, `Engine` e `ff7rebirth.exe`).
+   - Na Steam: clique com o botão direito no jogo → **Gerenciar** → **Explorar arquivos locais**.
+3. Abra o `.zip` e arraste a pasta **`End`** diretamente para a pasta raiz do jogo. Permita que o Windows mescle as pastas e substitua os arquivos se perguntar.
+4. Inicie o jogo normalmente.
 
-Close the game and delete `End\Binaries\Win64\d3d12.dll` and the `End\Binaries\Win64\meshemu` folder.
+Isso instala a `d3d12.dll` e a pasta `meshemu` (conversor `meshemu-conv.exe`, reparador `wavefix.exe`, `dxcompiler.dll` e documentação) em `End\Binaries\Win64`. Não é necessário instalar Python nem rodar nenhum script.
 
-## Performance
+- **Se você já tiver outra `d3d12.dll` (outro mod):** o passo 3 vai substituí-la (por exemplo, mods de spoofing de feature level, que este patch já faz sozinho). Faça backup dela antes se quiser restaurar depois.
+- **Primeira execução:** ao abrir o jogo pela primeira vez (e após atualizações do jogo), o patch lê os *mesh shaders* do `.pak` e faz o *precache* em segundo plano (de alguns segundos a ~2 minutos, dependendo da CPU). Geometrias que faltarem nesse momento aparecem sozinhas sem precisar reiniciar. Nas execuções seguintes o carregamento usa o cache salvo em `End\Binaries\Win64\meshemu\precache\` e `cache\`.
+- **Reparo Wave64 sob demanda:** na primeira vez que um shader `WaveSize(32)` for carregado em uma área nova, o `wavefix.exe` converte e guarda em `meshemu\cache\wave64\` automaticamente.
 
-Measured on an NVIDIA TITAN V (Volta, 12 GB HBM2) at one busy outdoor spot, 30-second averages, 100% render
-scale, GPU at about 1650 MHz:
+---
 
-| Preset | 1440p, TAAU | 1440p, FSR | 1080p, FSR |
-|---|---|---|---|
-| High | 46.5 FPS (min 42.3) | 42.6 FPS (min 39.0) | 51.3 FPS (min 46.5) |
-| Medium | 49.8 FPS (min 46.4) | 46.1 FPS (min 43.3) | 53.9 FPS (min 50.1) |
-| Low | 57.4 FPS (min 53.8) | 53.0 FPS (min 49.1) | 63.7 FPS (min 57.8) |
+## Como desinstalar
 
-1080p was measured with FSR only; with TAAU, expect roughly 8% more there too.
+Feche o jogo e apague:
+- `End\Binaries\Win64\d3d12.dll`
+- A pasta `End\Binaries\Win64\meshemu\`
 
-NVIDIA Quadro P1000 (Pascal, 4 GB), same spot, Lowest preset, TAA, GPU at 1544 MHz:
+---
 
-| Resolution | Render scale | FPS |
-|---|---|---|
-| 1080p | 50% | 24.3 (min 22.3) |
-| 720p | 66% | 28.2 (min 25.6) |
+## Dicas de desempenho (especialmente na RX 580)
 
-On the P1000 about 16 ms of each frame does not shrink with resolution, and VRAM use sits at about 3.8 of
-4 GB.
+- **Resolução:** na RX 580, comece em **720p (`1280×720`)** ou **1080p com escala de resolução reduzida** — diminuir a resolução é o que mais alivia a GPU.
+- **Qualidade gráfica:** deixe **Sombras no Baixo** (`sg.ShadowQuality=0`) e **Texturas / Malhas** no Baixo ou Médio (especialmente em modelos de 4 GB de VRAM, já que o jogo quase lota os 4 GB sozinho).
+- **Use TAAU em vez de FSR em escala 100%:** em resolução nativa, o TAAU costuma ser 8–9% mais leve que o FSR.
+- **Mantenha a GPU refrigerada:** a emulação de *mesh shaders* usa bastante computação e pode causar *thermal throttling* se a curva de ventoinha estiver muito baixa.
 
-Emulating the mesh shaders costs roughly a quarter to a third of the GPU's time; the rest is the game's own
-rendering. Tips:
+---
 
-- **Use TAAU rather than FSR at 100% render scale.** At native resolution both only anti-alias, and FSR's
-  pass is the heavier one. On the TITAN V, TAAU was 8-9% faster at every preset at the same GPU clock.
-- **Check that your GPU actually boosts.** On NVIDIA, any app holding a GPU compute context (in testing, a
-  photo editor left open) can pin the whole GPU in power state P2 at a reduced clock. On the TITAN V that
-  cost about 15%. Check with `nvidia-smi --query-gpu=pstate,clocks.sm --format=csv` while the game runs;
-  it should say P0.
-- Keep the GPU cool. Under this load the TITAN V reaches its temperature limit and throttles unless the fan
-  curve is raised.
-- Lower resolution helps more than lower presets: about 40% of a frame scales with resolution.
-- On 4 GB cards, keep texture and other memory-heavy settings at their lowest: the game alone nearly fills
-  the card.
+## Solução de problemas
 
-## Troubleshooting
+- `End\Binaries\Win64\meshemu\meshemu.log`: registra criação do dispositivo D3D12, recursos da GPU, pipelines convertidos e chamadas emuladas.
+- `End\Binaries\Win64\meshemu\convert.log`: registra o resultado do *precache*, conversões de *mesh shaders*, rebaixamento 16-bit (`lower16`) e reparos do `wavefix.exe`.
+- **Geometria sumindo:** confirme no `convert.log` se aparece o resumo `precache:` com os shaders convertidos.
+- **Crash com "Fatal error":** procure linhas `pipeline creation failed` no `meshemu.log`; os shaders rejeitados ficam salvos em `meshemu\dump\failed\`. Anexe ambos ao abrir uma *issue*.
+- **Perfilamento de GPU:** crie um arquivo vazio chamado `meshemu\profile.txt` antes de abrir o jogo para registrar tempos de GPU da emulação no `meshemu.log`.
 
-- `<game>\End\Binaries\Win64\meshemu\meshemu.log`: what the patch did (device creation, converted
-  pipelines, skipped draws).
-- `<game>\End\Binaries\Win64\meshemu\convert.log`: shader conversion output. A pair that keeps failing
-  there stays invisible.
-- Geometry missing for good: check that `convert.log` shows a `precache:` summary and conversions. Shaders the patch cannot convert (amplification shaders, per-primitive outputs) are
-  logged and skipped. The game builds tested so far do not use them.
-- The game crashes while loading with a "Fatal error": look for `pipeline creation failed` lines in
-  `meshemu.log`. They name each shader the GPU rejected and its required-feature flags, and the shaders are
-  saved to `meshemu\dumpailed\`. Please attach both to an issue.
-- Creating an empty file `meshemu\profile.txt` before launching adds GPU timings of the emulated draws to
-  `meshemu.log` every few seconds.
+---
 
-## How it works
+## Como funciona
 
-- **Capability spoofing:** when the GPU refuses feature level 12_2 (or 12_1 on Feature Level 12_0 GPUs such as AMD Polaris / RX 580), the device falls back `12_2 -> 12_1 -> 12_0`, and the
-  game is told 12_2 / 12_1 and mesh shader tier 1 are available.
-- **Wave-size repair for fixed-Wave64 GPUs** (`converter/wavefix.cpp` → `meshemu\tools\wavefix.exe`): some SM 6.6 game shaders declare `[WaveSize(32)]` even though they do not use wave-, quad-, or derivative-sensitive intrinsics. On fixed-Wave64 GPUs (such as AMD RX 580, `wave 64-64`), the driver rejects those pipelines. When pipeline creation fails after 16-bit lowering, the proxy runs `wavefix.exe`, which disassembles the DXIL via the bundled `dxcompiler.dll`, verifies that none of the 34 wave/quad/derivative intrinsics are present, rewrites the declared wave size to match the GPU's `WaveLaneCountMin` (`64`), re-validates/signs the DXIL, caches it in `meshemu\cache\wave64\`, and retries. See [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md).
-- **Shader conversion** (`conv/`, `meshemu-conv.exe`, a self-contained Rust port of `converter/convert.py`
-  with identical output): mesh shaders are rewritten at the DXIL level and re-signed with Microsoft's
-  validator. The game's mesh shaders compute vertex t and primitive t in thread t without sharing data
-  between threads. So the shader itself can run as the **vertex shader**, and a small compute shader
-  version writes only the triangle indices. Those two do not depend on the pixel shader, so every mesh
-  shader in the game's pak is converted ahead of time (**precache**, about 10 seconds on 40 threads for
-  the game's 3,344 mesh shaders). Mesh shaders that cannot run as a vertex shader are converted per mesh
-  and pixel shader pair once the game creates the pipeline.
-- **16-bit shader math** (GPUs without native 16-bit support, such as Pascal): some of the game's shaders,
-  mesh shaders and one particle compute shader, read 16-bit floats from typed buffers. The converter
-  rewrites those reads as 32-bit reads; the GPU converts the stored values on load, so results are
-  identical. When the GPU rejects one of the game's own pipelines for this reason, the patch rewrites the
-  shader with `meshemu-conv --lower16` (precached in `meshemu\precache\lower16` on such GPUs) and retries.
-- **Draw translation** (`proxy/proxy.cpp`): every `DispatchMesh` / `ExecuteIndirect(DISPATCH_MESH)` becomes
-  "index compute pass, barrier, indexed draw" using the game's own indirect arguments, with the game's
-  root arguments replayed for the compute pass. A `DispatchMesh` too large for the working buffer is drawn
-  in several such passes.
+- **Spoofing de capacidades (`proxy/proxy.cpp`):** quando a GPU recusa Feature Level `12_2` (ou `12_1` em placas `12_0` como a RX 580), o dispositivo faz fallback `12_2 -> 12_1 -> 12_0` e informa ao jogo suporte a `12_2`/`12_1` e `MeshShaderTier 1`.
+- **Conversão de Mesh Shaders (`conv/` → `meshemu-conv.exe`):** reescreve os *mesh shaders* no nível DXIL e reassina via `dxcompiler.dll`. Os *mesh shaders* do jogo calculam vértice e primitiva por thread sem compartilhamento complexo, permitindo rodar o próprio shader como *vertex shader* junto de um *compute shader* enxuto que gera apenas os índices dos triângulos (*precache* de 2.639 shaders direto do `.pak`; os demais convertem por par MS+PS sob demanda).
+- **Rebaixamento de 16-bit (`--lower16`):** em GPUs sem `Native16BitShaderOps` (como Polaris e Pascal), leituras tipadas de `float16` são reescritas para `float32` sem perda de precisão.
+- **Reparo WaveSize(32) → WaveSize(64) (`converter/wavefix.cpp` → `wavefix.exe`):** desmonta shaders rejeitados pelo driver Wave64, garante que nenhum dos 34 intrínsecos sensíveis à largura da wave/quad/derivadas está presente, altera `!{i32 32}` para `!{i32 64}` (ou o `WaveLaneCountMin` da GPU ativa), valida/assina o DXIL e salva em `meshemu\cache\wave64\`.
+- **Tradução de desenhos (`proxy/proxy.cpp`):** cada `DispatchMesh` / `ExecuteIndirect(DISPATCH_MESH)` é traduzido em `Compute Pass (índices) -> Barreira -> DrawIndexed` reaproveitando os argumentos indiretos do próprio jogo.
 
-[docs/DESIGN.md](docs/DESIGN.md) has the full design notes and the history of what was tried, including
-measurements of the approaches that did not pay off.
+Consulte [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md) para os detalhes da adaptação RX 580 e [docs/DESIGN.md](docs/DESIGN.md) para o documento de arquitetura do projeto original (em inglês).
 
-## Building from source
+---
 
-Needs Visual Studio 2022 or newer with "Desktop development with C++", Rust (`cargo`), and Python 3.8+ for
-the build and test scripts.
+## Compilando a partir do código-fonte
+
+Requisitos: **Visual Studio 2022 ou mais recente** com *"Desenvolvimento para desktop com C++"* (ferramentas x64 + Windows SDK), **Rust (`cargo`)** e **Python 3.8+**.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This downloads the pinned DXC release into `third_party\dxc`, builds `proxy\d3d12.dll`,
-`conv\target\release\meshemu-conv.exe`, `converter\dxasm.exe` and `converter\wavefix.exe`, and writes the drag-and-drop release zip
-to `dist\`. The package folder `dist\<name>` also has `install.ps1` and `uninstall.ps1`, which find the
-game, keep another mod's `d3d12.dll` as `d3d12.dll.meshemu-backup` and put it back on uninstall.
-`converter/convert.py` stays as the reference implementation: the proxy uses it when `meshemu-conv.exe` is
-missing, and both must produce byte-identical shaders. `tests/run.sh` (Git Bash) renders a test mesh
-shader scene with real mesh shaders on WARP and through the patch on your GPU and compares the pixels.
-`HARNESS_MS_GAME=1` uses a test shader shaped like the game's.
+O script baixa automaticamente o DXC `1.8.2502` em `third_party\dxc`, compila `proxy\d3d12.dll`, `conv\target\release\meshemu-conv.exe`, `converter\dxasm.exe` e `converter\wavefix.exe`, e gera o pacote `.zip` pronto para arrastar e soltar em `dist\`.
 
-## Disclaimer
+---
 
-Unofficial fan project, not affiliated with or endorsed by Square Enix, NVIDIA or Microsoft. FINAL FANTASY
-is a registered trademark of Square Enix. You need your own copy of the game. This repository contains no
-game code or game data: shaders are extracted and converted on your machine and stay there. Use at your
-own risk.
+## Aviso Legal
 
-## License
+Projeto não oficial feito por fãs, sem afiliação ou endosso da Square Enix, AMD, NVIDIA ou Microsoft. FINAL FANTASY é marca registrada da Square Enix. Você precisa da sua própria cópia do jogo. Este repositório não contém código nem dados do jogo: todos os shaders são extraídos e convertidos localmente na sua máquina. Use por sua conta e risco.
 
-[GNU General Public License v3.0](LICENSE), with an additional permission (GPLv3 section 7) for combining
-the patch with Microsoft's DirectX Shader Compiler, which it needs at run time. Details and third-party
-components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Licença
+
+[GNU General Public License v3.0](LICENSE), com permissão adicional (GPLv3 seção 7) para combinação com o DirectX Shader Compiler da Microsoft em tempo de execução. Detalhes e componentes de terceiros em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,17 +1,17 @@
 # Changelog
 
-## v0.3.1-beta-rx580.1 (2026-12-19): AMD Polaris / GCN (RX 580) fork
+## v0.3.1-beta-rx580.1 (2026-12-19): fork para AMD Polaris / GCN (RX 580)
 
-- **DirectX 12 Feature Level `12_0` support (`proxy/proxy.cpp`):**
-  - `Proxy_D3D12CreateDevice` now falls back `12_2 -> 12_1 -> 12_0` (and `12_1 -> 12_0`) so Feature Level `12_0` GPUs such as AMD Polaris / GCN (Radeon RX 580) can create the D3D12 device.
-  - `Hk_CheckFeatureSupport(FEATURE_LEVELS)` now spoofs `12_1` (`0xC100`) in addition to `12_2` (`0xC200`) when requested by the game.
-  - Startup GPU log now also reports `binding tier`, `CR tier`, `ROV`, and `wave <min>-<max>` (`OPTIONS` + `OPTIONS1`).
-- **Automatic `WaveSize(32)` → `WaveSize(64)` shader repair (`converter/wavefix.cpp` + `proxy/proxy.cpp`):**
-  - Added `converter/wavefix.cpp` (`meshemu\tools\wavefix.exe`), which disassembles DXIL via the bundled `dxcompiler.dll`, verifies that no wave-, quad-, or derivative-dependent intrinsics are used (refusing unsafe shaders with exit code `3`), rewrites the wave-size metadata to the GPU's `WaveLaneCountMin` (`64` on Polaris), and re-validates/signs the DXIL container.
-  - `Hk_CreateComputePipelineState` and `Hk_CreatePipelineState` now fall back to `wavefix.exe` (caching outputs in `meshemu\cache\wave64\` and dumping originals in `meshemu\dump\wave64\`) when PSO creation still fails after `lower16`.
-  - Added a 30-second execution timeout (`RunTool`) to prevent external tool hangs from stalling pipeline creation.
-- **Build & packaging (`converter/build.cmd`, `build.ps1`):** compiles `wavefix.exe` and bundles it into `End\Binaries\Win64\meshemu\tools\` in the release zip.
-- **Documentation:** added [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md) and [README.pt-BR.md](README.pt-BR.md).
+- **Suporte a DirectX 12 Feature Level `12_0` (`proxy/proxy.cpp`):**
+  - `Proxy_D3D12CreateDevice` agora faz fallback `12_2 -> 12_1 -> 12_0` (e `12_1 -> 12_0`), permitindo criar o dispositivo D3D12 em GPUs Feature Level `12_0` como a AMD Radeon RX 580 (Polaris / GCN).
+  - `Hk_CheckFeatureSupport(FEATURE_LEVELS)` agora informa `12_1` (`0xC100`) além de `12_2` (`0xC200`) quando solicitado pelo jogo.
+  - O log de inicialização da GPU agora registra também `binding tier`, `CR tier`, `ROV` e `wave <min>-<max>` (`OPTIONS` + `OPTIONS1`).
+- **Reparo automático de shaders `WaveSize(32)` → `WaveSize(64)` (`converter/wavefix.cpp` + `proxy/proxy.cpp`):**
+  - Adicionado `converter/wavefix.cpp` (`meshemu\tools\wavefix.exe`), que desmonta o DXIL via `dxcompiler.dll`, verifica que nenhum dos 34 intrínsecos sensíveis a wave/quad/derivadas está presente (recusando shaders inseguros com código `3`), reescreve os metadados de wave size para o `WaveLaneCountMin` da GPU (`64` na Polaris) e valida/reassina o DXIL.
+  - `Hk_CreateComputePipelineState` e `Hk_CreatePipelineState` agora acionam o `wavefix.exe` (com cache em `meshemu\cache\wave64\` e dump em `meshemu\dump\wave64\`) quando a criação do PSO falha após `lower16`.
+  - Adicionado timeout de 30 segundos em `RunTool` para evitar travamentos na criação de pipelines.
+- **Build e empacotamento (`converter/build.cmd`, `build.ps1`):** compila e inclui `wavefix.exe` em `End\Binaries\Win64\meshemu\tools\` no `.zip` de release.
+- **Documentação em PT-BR como idioma principal:** [README.md](README.md), [docs/POLARIS_RX580.md](docs/POLARIS_RX580.md) e versão em inglês em [README.en.md](README.en.md).
 
 ## v0.3.1-beta (2026-11-03): drag-and-drop install
 

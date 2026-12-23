@@ -51,7 +51,7 @@ Copy-Item (Join-Path $root 'proxy\d3d12.dll') $win64
 Copy-Item (Join-Path $root 'conv\target\release\meshemu-conv.exe'), (Join-Path $root 'converter\wavefix.exe'), (Join-Path $dxcRel 'dxcompiler.dll') $tools
 Copy-Item (Join-Path $dxcRel 'LICENSE-*.txt') (Join-Path $tools 'dxc-licenses')
 Copy-Item (Join-Path $root 'conv\THIRD_PARTY_LICENSES.txt') (Join-Path $tools 'meshemu-conv-licenses.txt')
-foreach ($f in 'README.md', 'README.pt-BR.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md') { Copy-Item (Join-Path $root $f) $meshemu }
+foreach ($f in 'README.md', 'README.en.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md') { Copy-Item (Join-Path $root $f) $meshemu }
 # Optional scripted install from the package folder (not in the zip).
 foreach ($f in 'install.ps1', 'uninstall.ps1', 'find-game.ps1') { Copy-Item (Join-Path $root $f) $out }
 
