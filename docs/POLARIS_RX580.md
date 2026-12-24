@@ -34,9 +34,11 @@ Isso gerava **três** incompatibilidades (a primeira já era tratada pelo upstre
 - **`converter/wavefix.cpp` (`meshemu\tools\wavefix.exe`):** utilitário C++17 independente mantido para uso manual e fallback sob demanda:
   - `wavefix scan <in.dxil>` — inspeciona o wave size declarado e informa se é seguro reescrever.
   - `wavefix fix <in.dxil> <out.dxil> [target_wave]` — quando `target_wave` é informado pelo proxy (`64`), não chama `D3D12CreateDevice`, evitando criar um segundo dispositivo D3D12 no driver com o jogo aberto.
-- **Cache em RAM + `ID3D12PipelineLibrary` + Estabilidade D3D12 (`proxy/proxy.cpp`):**
-  - Shaders reparados (`lower16` e `wave64`) e marcadores negativos (`.blocked`) são indexados em RAM na inicialização e substituídos proativamente **antes** de chamar `Create*PipelineState` e `ID3D12PipelineLibrary::Load*`, eliminando I/O de disco repetido e permitindo que o cache de PSOs da UE4 funcione com os shaders corrigidos.
-  - Técnicas de estabilidade adaptadas do projeto [FF7RebirthLegacyGPUCompat](https://github.com/agustinmorantes/FF7RebirthLegacyGPUCompat) (MIT): barreira `Close() -> COMMON` no buffer `scratch` em listas `DIRECT`, rastreamento de `SetDescriptorHeaps`, retenção de bindings de compute (`BindEmuCompute`) entre chamadas consecutivas, descarte de VRS quando `VRS tier == 0` e PSO *skip-token* seguro (`emptycs.hlsl`) para pipelines irrecuperáveis (como os 7 `ReflectionEnvironmentCS` que usam matemática `half` nativa).
+- **Cache em RAM + `pso_cache.bin` + Hot Path *Lock-Free* + Otimizações GCN4 (`proxy/proxy.cpp` e `conv/src/ir.rs`):**
+  - Shaders reparados (`lower16` e `wave64`) e marcadores negativos (`.blocked`) são indexados em RAM na inicialização e substituídos proativamente **antes** de chamar `Create*PipelineState` e `ID3D12PipelineLibrary::Load*`.
+  - Uma `ID3D12PipelineLibrary1` interna (`meshemu\pso_cache.bin`) armazena os PSOs nativos compilados (`cs`, `gfx` e `null`) com chaves de 128 bits sem ponteiros ASLR (`51,0 ms -> 0,086 ms` na recarga), enquanto `g_csPsoDedup` deduplica PSOs de compute compartilhados entre materiais.
+  - Caminho quente de gravação 100% *lock-free* e sem alocações na heap (`BindState` inline de 64 slots), sem bind de `kNullVs` no hardware e com restauração *lazy* de estado gráfico/compute (+ técnicas de estabilidade adaptadas de [FF7RebirthLegacyGPUCompat](https://github.com/agustinmorantes/FF7RebirthLegacyGPUCompat), MIT).
+  - No conversor DXIL (`meshemu-conv v0.1.2`), os **296** mesh shaders `(128, 64)` de mundo aberto usam `NumThreads=(64,1,1)` (1 única Wave64 por grupo), o Vertex Shader evita divisões inteiras `udiv`/`urem` de 32 bits em dispatches 1D e 2D potência de 2, e um passe de DCE remove código morto de vértice/primitiva (reduzindo o `precache` completo para ~67 s e convertendo **2.640** shaders em modo VS).
 
 ### 3. Build e empacotamento (`converter/build.cmd`, `build.ps1`, `VERSION`)
 
@@ -59,6 +61,6 @@ Testado em **AMD Radeon RX 580** (Windows, driver `31.0.21927.6001`):
 
 - **Armazenamento:** SSD (preferencialmente NVMe) para evitar pausas de streaming do DirectStorage em cutscenes.
 - **Resolução:** `1280×720` (ou `1080p` com escala de resolução reduzida).
-- **Sombras:** Baixo (`sg.ShadowQuality=0`).
-- **Texturas / Malha Esquelética:** Baixo–Médio (`sg.TextureQuality=1`, `sg.SkeletalMeshQuality=1`), especialmente em modelos de 4 GB de VRAM (o buffer de emulação ocupa ~256 MB).
+- **Sombras e Folhagem:** Baixo (`sg.ShadowQuality=0`, `sg.FoliageQuality=0`) — essencial para evitar saltos de `ms` em áreas abertas na arquitetura Wave64.
+- **Geometria, Distância de Visão, Efeitos e Pós-processamento:** Médio-Baixo (`sg.ViewDistanceQuality=1`, `sg.StaticMeshQuality=1`, `sg.SkeletalMeshQuality=1`, `sg.EffectsQuality=1`, `sg.PostProcessQuality=1`, `sg.ShadingQuality=1`, `sg.TextureQuality=1`).
 - **Limite de FPS:** travado em **60 FPS** (ou 30/40 FPS) em vez de ilimitado (`FrameRateLimit=60.000000`), evitando dessincronia e congelamentos de timeline em cutscenes.

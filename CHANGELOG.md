@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.1-beta-rx580.3 (2026-12-23): redução de oscilação de frametime (`ms`), `pso_cache.bin`, hot path lock-free e shaders otimizados para GCN/Wave64
+
+- **Cache persistente de PSOs nativos em disco (`ID3D12PipelineLibrary1` → `meshemu\pso_cache.bin`) e deduplicação de CS (`proxy/proxy.cpp`):**
+  - Mantém uma `ID3D12PipelineLibrary1` interna persistida atomicamente em `meshemu\pso_cache.bin` (com chaves de 128 bits independentes de ponteiros ASLR, serializando bytes das root signatures), eliminando os picos de compilação fria de `50–518 ms` do driver AMD ao recriar PSOs de mesh (`51,0 ms -> 0,086 ms` medido na RX 580).
+  - Deduplica `ID3D12PipelineState*` de compute por `(computeRs, ms)` na sessão (`g_csPsoDedup`) e mantém blobs de `precache\` em RAM sob demanda (`g_precacheBlobs`), evitando recompilar o mesmo compute shader para dezenas de materiais e reduzindo *misses* no cache de instruções L1 (`SQC` de 32 KB) da Polaris.
+- **Hot path *lock-free*, zero alocações na heap e retenção *lazy* de estado gráfico/compute (`proxy/proxy.cpp`):**
+  - Eliminados todos os 3 locks globais do caminho quente de gravação (`EmuInit` atômico, tabela `g_fastMeshSigs` *lock-free* em `Hk_ClExecuteIndirect` e cache MRU `thread_local` + `ClState::emu` em `SetPipelineState`), removendo contenção entre threads paralelas de RHI (especialmente em CPUs dual-CCX como Ryzen Zen 1).
+  - `BindState` / `RootArg` agora usam armazenamento fixo inline (64 DWORDs, zero `malloc`/`free` em `Reset` / `Set*RootSignature`).
+  - Nunca faz bind do PSO dummy `kNullVs` no hardware e mantém `TRIANGLELIST`, `IndexBufferView`, `emuSrv`, `emuUav` e `emuOff` retidos entre draws de mesh consecutivos em listas `DIRECT`, restaurando o estado gráfico original apenas antes de draws não-mesh, bundles, meta-commands ou `Close()` (>55% menos chamadas ao driver por mesh draw).
+- **Otimizações de código DXIL para AMD Polaris / GCN4 (`conv/src/ir.rs` → `meshemu-conv.exe v0.1.2`):**
+  - **Corte de 50% nas waves de compute em shaders `(128, 64)`:** os **296** mesh shaders *bindless* de mundo aberto (`maxVerts=128, maxPrims=64`) agora compilam o passe index-only com `NumThreads=(64,1,1)` (1 única Wave64 por meshlet em vez de 2), eliminando a 2ª Wave64 ociosa (ganho medido de até 19–27% e tempo por dispatch estabilizado em `~19 µs` na RX 580).
+  - **Fast-path sem `udiv`/`urem` inteiro 32-bit no Vertex Shader:** substitui divisões inteiras dinâmicas ( ~70 instruções float na GCN4, que não possui divisor inteiro em hardware) por shifts/máscaras (`&` / `FirstbitLo` `>>`) para dispatches 1D (`{N,1,1}`) e 2D potência de 2 (`{64, linhas, 1}`).
+  - **Eliminação de Código Morto (DCE) em CS e VS + `%dx.types.Handle`:** remove matemática/loads mortos de vértices no CS (reduzindo shaders como `02fee41a` de `2.731` para `339` instruções, cortando a compilação fria pela metade e acelerando o `precache` completo de `121,4 s` para `67,4 s`, com **2.640** shaders convertidos em modo VS).
+
 ## v0.3.1-beta-rx580.2 (2026-12-23): estabilidade em cutscenes, precache Wave64 e cache em RAM
 
 - **Precache completo de shaders `WaveSize(32)` → `WaveSize(64)` (`conv/` → `meshemu-conv.exe`):**

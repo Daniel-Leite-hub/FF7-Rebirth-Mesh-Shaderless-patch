@@ -253,6 +253,8 @@ struct RsInfo {
     // Same parameter layout with mesh/ALL params visible to compute and other stage-only params turned into
     // placeholders, so graphics root arguments can be replayed by index for the mesh-as-compute dispatch.
     ID3D12RootSignature* compute = nullptr;
+    std::vector<char> gfxBytes;      // serialized graphics root signature (for pointer-free PSO cache keys)
+    std::vector<char> computeBytes;  // serialized compute root signature (for pointer-free PSO cache keys)
 };
 
 static std::shared_mutex g_rsMu;
@@ -409,9 +411,17 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateRootSignature(ID3D12Device* self, UINT
     RsInfo info;
     ID3DBlob* cb = nullptr;
     ID3DBlob* nb = RewriteRootSignature(blob, len, info, &cb);
+    if (nb) {
+        const char* p = (const char*)nb->GetBufferPointer();
+        info.gfxBytes.assign(p, p + nb->GetBufferSize());
+    } else if (blob && len) {
+        info.gfxBytes.assign((const char*)blob, (const char*)blob + len);
+    }
     HRESULT hr = nb ? orig(self, nodeMask, nb->GetBufferPointer(), nb->GetBufferSize(), riid, out)
                     : orig(self, nodeMask, blob, len, riid, out);
     if (cb) {
+        const char* cp = (const char*)cb->GetBufferPointer();
+        info.computeBytes.assign(cp, cp + cb->GetBufferSize());
         HRESULT chr = orig(self, nodeMask, cb->GetBufferPointer(), cb->GetBufferSize(), IID_PPV_ARGS(&info.compute));
         if (FAILED(chr)) {
             Log("compute variant root signature failed %08x", chr);
@@ -557,6 +567,7 @@ struct EmuPso {
 
 static std::shared_mutex g_psoMu;
 static std::unordered_map<ID3D12PipelineState*, EmuPso*> g_emuPso;
+static std::atomic<uint32_t> g_emuPsoGen{1};
 
 static EmuPso* FindEmu(ID3D12PipelineState* pso) {
     if (!pso) return nullptr;
@@ -564,6 +575,227 @@ static EmuPso* FindEmu(ID3D12PipelineState* pso) {
     auto it = g_emuPso.find(pso);
     return it == g_emuPso.end() ? nullptr : it->second;
 }
+
+// Per-thread lock-free MRU lookup for SetPipelineState / Reset (invalidated whenever g_emuPsoGen bumps).
+static EmuPso* LookupEmuFast(ID3D12PipelineState* pso) {
+    if (!pso) return nullptr;
+    struct TlsSlot { ID3D12PipelineState* pso; EmuPso* emu; uint32_t gen; };
+    thread_local TlsSlot tls[16] = {};
+    uint32_t gen = g_emuPsoGen.load(std::memory_order_acquire);
+    size_t idx = ((uintptr_t)pso >> 4) & 15;
+    if (tls[idx].pso == pso && tls[idx].gen == gen) return tls[idx].emu;
+    EmuPso* e = FindEmu(pso);
+    tls[idx] = {pso, e, gen};
+    return e;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent internal ID3D12PipelineLibrary1 (meshemu\pso_cache.bin), CS PSO deduplication,
+// and in-RAM precached mesh shader blobs.
+// ---------------------------------------------------------------------------------------------
+
+struct Hash128 {
+    uint64_t a = 14695981039346656037ull;
+    uint64_t b = 10995116282119911793ull;
+    void feed(const void* data, size_t len) {
+        const unsigned char* p = (const unsigned char*)data;
+        for (size_t i = 0; i < len; i++) {
+            a = (a ^ p[i]) * 1099511628211ull;
+            b = (b ^ (uint64_t)(p[i] + 0x9e)) * 14695981039346656039ull;
+        }
+    }
+    template <typename T>
+    void feedVal(const T& v) { feed(&v, sizeof(T)); }
+    std::wstring key(const wchar_t* prefix) const {
+        wchar_t buf[64];
+        swprintf(buf, 64, L"%ls%016llx%016llx", prefix, (unsigned long long)a, (unsigned long long)b);
+        return buf;
+    }
+};
+
+// Feed baseStream subobjects without ASLR pointer values (substituting serialized root signature bytes).
+static void FeedBaseStreamKey(Hash128& h, const std::vector<char>& baseStream, const RsInfo* ri) {
+    D3D12_PIPELINE_STATE_STREAM_DESC sd = {baseStream.size(), (void*)baseStream.data()};
+    StreamView sv(&sd);
+    for (auto& it : sv.items) {
+        uint32_t t = (uint32_t)it.type;
+        h.feedVal(t);
+        if (it.type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
+            if (ri) h.feed(ri->gfxBytes.data(), ri->gfxBytes.size());
+        } else if (it.type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
+            auto& il = ((const SubObj<D3D12_INPUT_LAYOUT_DESC>*)it.ptr)->inner;
+            h.feedVal(il.NumElements);
+            for (UINT i = 0; i < il.NumElements && il.pInputElementDescs; i++) {
+                const auto& e = il.pInputElementDescs[i];
+                if (e.SemanticName) h.feed(e.SemanticName, strlen(e.SemanticName));
+                h.feedVal(e.SemanticIndex);
+                h.feedVal(e.Format);
+                h.feedVal(e.InputSlot);
+                h.feedVal(e.AlignedByteOffset);
+                h.feedVal(e.InputSlotClass);
+                h.feedVal(e.InstanceDataStepRate);
+            }
+        } else if (it.type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING) {
+            auto& vi = ((const SubObj<D3D12_VIEW_INSTANCING_DESC>*)it.ptr)->inner;
+            h.feedVal(vi.ViewInstanceCount);
+            h.feedVal(vi.Flags);
+            if (vi.pViewInstanceLocations && vi.ViewInstanceCount)
+                h.feed(vi.pViewInstanceLocations, vi.ViewInstanceCount * sizeof(D3D12_VIEW_INSTANCE_LOCATION));
+        } else {
+            h.feed(it.ptr, it.size);
+        }
+    }
+}
+
+static std::mutex g_psoLibMu;
+static ID3D12Device* g_psoLibDev = nullptr;
+static ID3D12PipelineLibrary1* g_psoLib = nullptr;
+static std::atomic<void*> g_internalPsoLib{nullptr};
+static std::vector<char> g_psoLibInitBlob;  // must outlive g_psoLib per D3D12 CreatePipelineLibrary contract
+static bool g_psoLibDirty = false;
+static bool g_psoLibSaverStarted = false;
+static ULONGLONG g_psoLibLastStoreTick = 0;
+static UINT g_psoLibUnsaved = 0, g_psoLibHits = 0, g_psoLibStores = 0;
+
+static void FlushInternalPsoLibLocked(std::vector<char>& snap, UINT& hits, UINT& stores) {
+    snap.clear();
+    if (!g_psoLib || !g_psoLibDirty) return;
+    SIZE_T sz = g_psoLib->GetSerializedSize();
+    if (!sz) return;
+    snap.resize(sz);
+    if (SUCCEEDED(g_psoLib->Serialize(snap.data(), sz))) {
+        g_psoLibDirty = false;
+        g_psoLibUnsaved = 0;
+        hits = g_psoLibHits;
+        stores = g_psoLibStores;
+    } else {
+        snap.clear();
+    }
+}
+
+static void WritePsoCacheSnap(const std::vector<char>& snap, UINT hits, UINT stores) {
+    if (snap.empty()) return;
+    std::wstring tmp = g_dir + L"pso_cache.bin.tmp";
+    std::wstring dst = g_dir + L"pso_cache.bin";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return;
+    size_t wr = fwrite(snap.data(), 1, snap.size(), f);
+    fclose(f);
+    if (wr == snap.size() && MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        Log("saved pso_cache.bin (%zu KB, %u warm hits, %u stored)", snap.size() >> 10, hits, stores);
+    } else {
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+static void StartPsoLibSaverOnce() {
+    if (g_psoLibSaverStarted) return;
+    g_psoLibSaverStarted = true;
+    std::thread([] {
+        for (;;) {
+            Sleep(2000);
+            std::vector<char> snap;
+            UINT hits = 0, stores = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_psoLibMu);
+                if (g_psoLibDirty &&
+                    (g_psoLibUnsaved >= 24 || GetTickCount64() - g_psoLibLastStoreTick >= 3000)) {
+                    FlushInternalPsoLibLocked(snap, hits, stores);
+                }
+            }
+            if (!snap.empty()) WritePsoCacheSnap(snap, hits, stores);
+        }
+    }).detach();
+}
+
+static ID3D12PipelineLibrary1* EnsureInternalPsoLibLocked(ID3D12Device* dev) {
+    if (!dev) return nullptr;
+    if (g_psoLibDev == dev && g_psoLib) return g_psoLib;
+    if (g_psoLib) {
+        std::vector<char> snap;
+        UINT hits = 0, stores = 0;
+        FlushInternalPsoLibLocked(snap, hits, stores);
+        if (!snap.empty()) WritePsoCacheSnap(snap, hits, stores);
+        g_internalPsoLib.store(nullptr, std::memory_order_release);
+        g_psoLib->Release();
+        g_psoLib = nullptr;
+        g_psoLibInitBlob.clear();
+    }
+    g_psoLibDev = dev;
+    ID3D12Device1* d1 = nullptr;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&d1)))) return nullptr;
+    auto createLib = ORIG(t_devCreatePipelineLibrary, d1,
+                          HRESULT(STDMETHODCALLTYPE*)(ID3D12Device1*, const void*, SIZE_T, REFIID, void**));
+    std::wstring path = g_dir + L"pso_cache.bin";
+    if (ReadFileBytes(path, g_psoLibInitBlob) && !g_psoLibInitBlob.empty()) {
+        HRESULT hr = createLib(d1, g_psoLibInitBlob.data(), g_psoLibInitBlob.size(), IID_PPV_ARGS(&g_psoLib));
+        if (SUCCEEDED(hr) && g_psoLib) {
+            Log("loaded pso_cache.bin (%zu KB)", g_psoLibInitBlob.size() >> 10);
+        } else {
+            Log("pso_cache.bin invalidated (%08x); starting fresh PSO cache", hr);
+            g_psoLib = nullptr;
+            g_psoLibInitBlob.clear();
+        }
+    }
+    if (!g_psoLib) {
+        g_psoLibInitBlob.clear();
+        createLib(d1, nullptr, 0, IID_PPV_ARGS(&g_psoLib));
+    }
+    d1->Release();
+    if (g_psoLib) {
+        g_internalPsoLib.store((ID3D12PipelineLibrary*)g_psoLib, std::memory_order_release);
+        StartPsoLibSaverOnce();
+    }
+    return g_psoLib;
+}
+
+static bool PsoLibLoadCompute(ID3D12Device* dev, const std::wstring& key, const D3D12_COMPUTE_PIPELINE_STATE_DESC& cd,
+                              ID3D12PipelineState** out) {
+    std::lock_guard<std::mutex> lk(g_psoLibMu);
+    auto lib = EnsureInternalPsoLibLocked(dev);
+    if (!lib) return false;
+    if (SUCCEEDED(lib->LoadComputePipeline(key.c_str(), &cd, IID_PPV_ARGS(out))) && *out) {
+        g_psoLibHits++;
+        return true;
+    }
+    return false;
+}
+
+static bool PsoLibLoadStream(ID3D12Device* dev, const std::wstring& key, const D3D12_PIPELINE_STATE_STREAM_DESC& sd,
+                             REFIID riid, void** out) {
+    std::lock_guard<std::mutex> lk(g_psoLibMu);
+    auto lib = EnsureInternalPsoLibLocked(dev);
+    if (!lib) return false;
+    if (SUCCEEDED(lib->LoadPipeline(key.c_str(), &sd, riid, out)) && *out) {
+        g_psoLibHits++;
+        return true;
+    }
+    return false;
+}
+
+static void PsoLibStore(ID3D12Device* dev, const std::wstring& key, ID3D12PipelineState* pso) {
+    if (!pso) return;
+    std::lock_guard<std::mutex> lk(g_psoLibMu);
+    auto lib = EnsureInternalPsoLibLocked(dev);
+    if (!lib) return;
+    if (SUCCEEDED(lib->StorePipeline(key.c_str(), pso))) {
+        g_psoLibDirty = true;
+        g_psoLibUnsaved++;
+        g_psoLibStores++;
+        g_psoLibLastStoreTick = GetTickCount64();
+    }
+}
+
+// In-session deduplication of emulated compute PSOs sharing (computeRs, csKey) and in-RAM precache blobs.
+static std::mutex g_csDedupMu;
+static std::unordered_map<std::string, ID3D12PipelineState*> g_csPsoDedup;
+
+struct CachedPrecacheMs {
+    std::vector<char> cs, vs;
+    unsigned mv = 0, mp = 0, rowBytes = 0, maxGroups = 0, idxRegion = 0;
+};
+static std::shared_mutex g_precacheBlobMu;
+static std::unordered_map<std::string, std::shared_ptr<const CachedPrecacheMs>> g_precacheBlobs;
 
 // ---------------------------------------------------------------------------------------------
 // Background shader conversion: meshemu\tools\meshemu-conv.exe (or convert.py) dump -> cache whenever a new
@@ -871,6 +1103,10 @@ static void RunPrecache() {
                                 BELOW_NORMAL_PRIORITY_CLASS);
     if (code != ~0u) {
         Log("precache finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
+        {
+            std::unique_lock<std::shared_mutex> lk(g_precacheBlobMu);
+            g_precacheBlobs.clear();
+        }
         LoadShaderCaches();
     }
 }
@@ -915,69 +1151,150 @@ static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const 
     if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
 }
 
+static std::shared_ptr<const CachedPrecacheMs> LoadPrecachedMsBlob(const std::string& ms) {
+    {
+        std::shared_lock<std::shared_mutex> lk(g_precacheBlobMu);
+        auto it = g_precacheBlobs.find(ms);
+        if (it != g_precacheBlobs.end()) return it->second;
+    }
+    std::wstring pre = g_dir + L"precache\\" + Widen(ms);
+    auto item = std::make_shared<CachedPrecacheMs>();
+    std::vector<char> metaBytes;
+    if (!ReadFileBytes(pre + L".vs10.dxil", item->vs) || !ReadFileBytes(pre + L".cs10.dxil", item->cs) ||
+        !ReadFileBytes(pre + L".meta10", metaBytes)) {
+        return nullptr;
+    }
+    metaBytes.push_back(0);
+    if (sscanf(metaBytes.data(), "%u %u %u %u %u", &item->mv, &item->mp, &item->rowBytes, &item->maxGroups,
+               &item->idxRegion) != 5 || !item->maxGroups) {
+        return nullptr;
+    }
+    std::unique_lock<std::shared_mutex> lk(g_precacheBlobMu);
+    auto& slot = g_precacheBlobs[ms];
+    if (!slot) slot = item;
+    return slot;
+}
+
 // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
 static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
-    std::vector<char> csBytes, vsBytes, metaBytes;
-    std::wstring cache = g_dir + L"cache\\";
     if (e->amplification) { *why = "amplification shader"; return false; }
-    std::wstring pair = cache + Widen(e->ms + "_" + e->ps), pre = g_dir + L"precache\\" + Widen(e->ms);
+    RsInfo* ri = e->rs ? FindRs(e->rs) : nullptr;
+    if (!ri || ri->emuUav < 0 || !ri->compute) { *why = "root signature has no emulation params"; return false; }
+
+    std::shared_ptr<const CachedPrecacheMs> preBlob;
+    std::vector<char> csBytes, vsBytes, metaBytes;
+    const char *csData = nullptr, *vsData = nullptr;
+    size_t csSize = 0, vsSize = 0;
+    unsigned mv = 0, mp = 0, rowBytes = 0, maxGroups = 0, idxRegion = 0;
     bool precached = false;
-    bool preferPrecache = !e->noPrecache && IsPrecachedMs(e->ms);
-    if (preferPrecache && ReadFileBytes(pre + L".vs10.dxil", vsBytes) && ReadFileBytes(pre + L".cs10.dxil", csBytes) &&
-        ReadFileBytes(pre + L".meta10", metaBytes)) {
-        precached = true;
-    } else if (!ReadFileBytes(pair + L".cs10.dxil", csBytes) || !ReadFileBytes(pair + L".vs10.dxil", vsBytes) ||
-               !ReadFileBytes(pair + L".meta10", metaBytes)) {
-        // No per-pair conversion (yet): the precached one for the mesh shader (.vs10 is written last).
-        if (e->noPrecache || !ReadFileBytes(pre + L".vs10.dxil", vsBytes) || !ReadFileBytes(pre + L".cs10.dxil", csBytes) ||
-            !ReadFileBytes(pre + L".meta10", metaBytes)) {
+
+    if (!e->noPrecache && IsPrecachedMs(e->ms)) {
+        preBlob = LoadPrecachedMsBlob(e->ms);
+    }
+    if (!preBlob) {
+        std::wstring pair = g_dir + L"cache\\" + Widen(e->ms + "_" + e->ps);
+        if (ReadFileBytes(pair + L".cs10.dxil", csBytes) && ReadFileBytes(pair + L".vs10.dxil", vsBytes) &&
+            ReadFileBytes(pair + L".meta10", metaBytes)) {
+            metaBytes.push_back(0);
+            if (sscanf(metaBytes.data(), "%u %u %u %u %u", &mv, &mp, &rowBytes, &maxGroups, &idxRegion) != 5 || !maxGroups) {
+                *why = "bad meta";
+                return false;
+            }
+            csData = csBytes.data(); csSize = csBytes.size();
+            vsData = vsBytes.data(); vsSize = vsBytes.size();
+        } else if (!e->noPrecache && (preBlob = LoadPrecachedMsBlob(e->ms))) {
+            precached = true;
+        } else {
             *why = "not converted";
             return false;
         }
+    } else {
         precached = true;
     }
+
+    if (preBlob) {
+        csData = preBlob->cs.data(); csSize = preBlob->cs.size();
+        vsData = preBlob->vs.data(); vsSize = preBlob->vs.size();
+        mv = preBlob->mv; mp = preBlob->mp; rowBytes = preBlob->rowBytes;
+        maxGroups = preBlob->maxGroups; idxRegion = preBlob->idxRegion;
+    }
+
     // A precached conversion skips convert.py's VS/PS linkage check; if its pipeline fails, convert the pair.
     auto precacheFailed = [&] {
         if (!precached) return;
         e->noPrecache = true;
         if (WriteFileBytes(g_dir + L"dump\\" + Widen(e->ms + "_" + e->ps) + L".pair", "", 0)) RequestConvert();
     };
-    RsInfo* ri = e->rs ? FindRs(e->rs) : nullptr;
-    if (!ri || ri->emuUav < 0 || !ri->compute) { *why = "root signature has no emulation params"; return false; }
-    unsigned mv = 0, mp = 0, rowBytes = 0, maxGroups = 0, idxRegion = 0;
-    metaBytes.push_back(0);
-    if (sscanf(metaBytes.data(), "%u %u %u %u %u", &mv, &mp, &rowBytes, &maxGroups, &idxRegion) != 5 || !maxGroups) {
-        *why = "bad meta";
-        return false;
+
+    // Deduplicate compute PSOs across materials sharing (ri->compute, ms / ms_ps) and persist in pso_cache.bin.
+    char dedupPrefix[32];
+    snprintf(dedupPrefix, sizeof(dedupPrefix), "%p:", (void*)ri->compute);
+    std::string csDedupKey = std::string(dedupPrefix) + (precached ? e->ms : (e->ms + "_" + e->ps));
+
+    ID3D12PipelineState *cs = nullptr, *gfx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_csDedupMu);
+        auto it = g_csPsoDedup.find(csDedupKey);
+        if (it != g_csPsoDedup.end()) {
+            cs = it->second;
+            cs->AddRef();
+        }
+    }
+    if (!cs) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+        cd.pRootSignature = ri->compute;
+        cd.CS = {csData, csSize};
+        Hash128 ch;
+        ch.feed(ri->computeBytes.data(), ri->computeBytes.size());
+        ch.feed(csData, csSize);
+        std::wstring csLibKey = ch.key(L"cs_");
+        if (!PsoLibLoadCompute(dev, csLibKey, cd, &cs)) {
+            HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
+            if (FAILED(hr)) {
+                Log("CreateComputePipelineState for ms=%s%s failed %08x", e->ms.c_str(), precached ? " (precached)" : "", hr);
+                precacheFailed();
+                *why = "compute PSO failed";
+                return false;
+            }
+            PsoLibStore(dev, csLibKey, cs);
+        }
+        std::lock_guard<std::mutex> lk(g_csDedupMu);
+        auto& slot = g_csPsoDedup[csDedupKey];
+        if (!slot) {
+            slot = cs;
+            cs->AddRef();
+        }
     }
 
-    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
-    cd.pRootSignature = ri->compute;
-    cd.CS = {csBytes.data(), csBytes.size()};
-    ID3D12PipelineState *cs = nullptr, *gfx = nullptr;
-    HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
-    if (FAILED(hr)) {
-        Log("CreateComputePipelineState for ms=%s%s failed %08x", e->ms.c_str(), precached ? " (precached)" : "", hr);
-        precacheFailed();
-        *why = "compute PSO failed";
-        return false;
-    }
     StreamBuilder b;
     b.raw(e->baseStream.data(), e->baseStream.size());
     if (!e->psBytes.empty())
         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
-    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsData, vsSize});
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     auto nd = b.desc();
-    hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
-                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
-    if (FAILED(hr)) {
-        Log("emulated graphics PSO for ms=%s ps=%s%s failed %08x", e->ms.c_str(), e->ps.c_str(),
-            precached ? " (precached)" : "", hr);
-        cs->Release();
-        precacheFailed();
-        *why = "graphics PSO failed";
-        return false;
+
+    Hash128 gh;
+    FeedBaseStreamKey(gh, e->baseStream, ri);
+    gh.feedVal((uint64_t)e->psBytes.size());
+    if (!e->psBytes.empty()) gh.feed(e->psBytes.data(), e->psBytes.size());
+    gh.feedVal((uint64_t)vsSize);
+    gh.feed(vsData, vsSize);
+    std::wstring gfxLibKey = gh.key(L"gfx_");
+
+    if (!PsoLibLoadStream(dev, gfxLibKey, nd, IID_PPV_ARGS(&gfx))) {
+        HRESULT hr = ORIG(t_devCreatePipelineState, dev,
+                          HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+                                                      REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
+        if (FAILED(hr)) {
+            Log("emulated graphics PSO for ms=%s ps=%s%s failed %08x", e->ms.c_str(), e->ps.c_str(),
+                precached ? " (precached)" : "", hr);
+            cs->Release();
+            precacheFailed();
+            *why = "graphics PSO failed";
+            return false;
+        }
+        PsoLibStore(dev, gfxLibKey, gfx);
     }
     if (precached) LOG_N(50, "ms=%s ps=%s: precached conversion", e->ms.c_str(), e->ps.c_str());
     e->maxPrims = mp;
@@ -1386,7 +1703,26 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{kNullVs, sizeof(kNullVs)});
     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     auto nd = b.desc();
-    HRESULT hr = orig(self, &nd, riid, out);
+
+    RsInfo* nullRi = e->rs ? FindRs(e->rs) : nullptr;
+    Hash128 nh;
+    FeedBaseStreamKey(nh, e->baseStream, nullRi);
+    // Include ms+ps identity in the null key so distinct mesh PSOs never alias in pso_cache.bin.
+    nh.feed(e->ms.data(), e->ms.size());
+    nh.feed(e->ps.data(), e->ps.size());
+    std::wstring nullLibKey = nh.key(L"null_");
+
+    HRESULT hr = S_OK;
+    if (!out || !PsoLibLoadStream(self, nullLibKey, nd, riid, out)) {
+        hr = orig(self, &nd, riid, out);
+        if (SUCCEEDED(hr) && out && *out) {
+            ID3D12PipelineState* np = nullptr;
+            if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&np)))) {
+                PsoLibStore(self, nullLibKey, np);
+                np->Release();
+            }
+        }
+    }
 
     const char* why = "";
     bool have = SUCCEEDED(hr) && BuildEmu(e, self, &why);
@@ -1396,8 +1732,11 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
     if (SUCCEEDED(hr) && out && *out) {
         ID3D12PipelineState* pso = nullptr;
         if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&pso)))) {
-            std::unique_lock<std::shared_mutex> lk(g_psoMu);
-            g_emuPso[pso] = e;
+            {
+                std::unique_lock<std::shared_mutex> lk(g_psoMu);
+                g_emuPso[pso] = e;
+            }
+            g_emuPsoGen.fetch_add(1, std::memory_order_release);
             pso->Release();
         }
     } else {
@@ -1457,7 +1796,8 @@ static HRESULT STDMETHODCALLTYPE Hk_LibLoadPipeline(ID3D12PipelineLibrary1* self
 }
 
 static HRESULT STDMETHODCALLTYPE Hk_LibStorePipeline(ID3D12PipelineLibrary* self, LPCWSTR name, ID3D12PipelineState* pso) {
-    if (IsSkipTokenPso(pso) || FindEmu(pso)) return S_OK;
+    if ((void*)self != g_internalPsoLib.load(std::memory_order_relaxed) && (IsSkipTokenPso(pso) || FindEmu(pso)))
+        return S_OK;
     return ORIG(t_libStorePipeline, self, decltype(&Hk_LibStorePipeline))(self, name, pso);
 }
 
@@ -1482,12 +1822,34 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineLibrary(ID3D12Device1* self, c
 }
 
 // ---------------------------------------------------------------------------------------------
-// Command signatures
+// Command signatures (lock-free fast table for the hot ExecuteIndirect path)
 // ---------------------------------------------------------------------------------------------
 
+struct FastMeshSig {
+    std::atomic<ID3D12CommandSignature*> sig{nullptr};
+    std::atomic<UINT> stride{0};
+};
+static FastMeshSig g_fastMeshSigs[16];
+static std::atomic<int> g_fastMeshSigCount{0};
 static std::shared_mutex g_sigMu;
-// Mesh command signatures -> argument stride; 0 = layout we cannot emulate (skip).
+// Fallback map if more than 16 distinct mesh command signatures are ever created.
 static std::unordered_map<ID3D12CommandSignature*, UINT> g_meshSigs;
+
+static inline bool LookupMeshSig(ID3D12CommandSignature* sig, UINT& stride) {
+    int n = g_fastMeshSigCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        if (g_fastMeshSigs[i].sig.load(std::memory_order_relaxed) == sig) {
+            stride = g_fastMeshSigs[i].stride.load(std::memory_order_relaxed);
+            return true;
+        }
+    }
+    if (n < 16) return false;
+    std::shared_lock<std::shared_mutex> lk(g_sigMu);
+    auto it = g_meshSigs.find(sig);
+    if (it == g_meshSigs.end()) return false;
+    stride = it->second;
+    return true;
+}
 
 static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                            ID3D12RootSignature* rs, REFIID riid, void** out) {
@@ -1513,9 +1875,24 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, c
         if (SUCCEEDED(hr) && out && *out) {
             ID3D12CommandSignature* sig = nullptr;
             if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&sig)))) {
-                bool simple = desc->NumArgumentDescs == 1;
+                UINT st = (desc->NumArgumentDescs == 1) ? desc->ByteStride : 0;
                 std::unique_lock<std::shared_mutex> lk(g_sigMu);
-                g_meshSigs[sig] = simple ? desc->ByteStride : 0;
+                bool updated = false;
+                int n = g_fastMeshSigCount.load(std::memory_order_relaxed);
+                for (int i = 0; i < n; i++) {
+                    if (g_fastMeshSigs[i].sig.load(std::memory_order_relaxed) == sig) {
+                        g_fastMeshSigs[i].stride.store(st, std::memory_order_relaxed);
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && n < 16) {
+                    g_fastMeshSigs[n].sig.store(sig, std::memory_order_relaxed);
+                    g_fastMeshSigs[n].stride.store(st, std::memory_order_relaxed);
+                    g_fastMeshSigCount.store(n + 1, std::memory_order_release);
+                    updated = true;
+                }
+                if (!updated) g_meshSigs[sig] = st;
                 sig->Release();
             }
         }
@@ -1524,24 +1901,33 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, c
 }
 
 // ---------------------------------------------------------------------------------------------
-// Command lists
+// Command lists (zero-heap-allocation root binding state & lazy graphics/compute restoration)
 // ---------------------------------------------------------------------------------------------
+
+constexpr UINT kMaxRootSlots = 64;
 
 struct RootArg {
     enum Kind : uint8_t { None, Table, Consts, Cbv, Srv, Uav } kind = None;
-    UINT64 value = 0;            // GPU handle / GPU VA
-    std::vector<UINT> consts;    // root constants
+    uint8_t numConsts = 0;
+    UINT64 value = 0;                // GPU handle / GPU VA
+    UINT consts[kMaxRootSlots] = {}; // D3D12 root signature budget is at most 64 DWORDs total
 };
 
 struct BindState {
     ID3D12RootSignature* rs = nullptr;
-    std::vector<RootArg> args;
+    UINT count = 0;
+    RootArg args[kMaxRootSlots];
     void reset(ID3D12RootSignature* r) {
         rs = r;
-        args.clear();
+        for (UINT i = 0; i < count; i++) {
+            args[i].kind = RootArg::None;
+            args[i].numConsts = 0;
+        }
+        count = 0;
     }
     RootArg& at(UINT i) {
-        if (args.size() <= i) args.resize(i + 1);
+        if (i >= kMaxRootSlots) i = kMaxRootSlots - 1;
+        if (count <= i) count = i + 1;
         return args[i];
     }
 };
@@ -1549,31 +1935,56 @@ struct BindState {
 struct ClState {
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12PipelineState* pso = nullptr;
+    EmuPso* emu = nullptr;
+    ID3D12PipelineState* hwPso = nullptr;  // PSO currently bound on the underlying D3D12 command list
     bool skipping = false;
     D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D12_PRIMITIVE_TOPOLOGY hwTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     bool hasIb = false;
     D3D12_INDEX_BUFFER_VIEW ib = {};
+    bool hwEmuIb = false;
+    UINT hwEmuIbRegion = 0;
+    bool emuGfxDirty = false;
+    ID3D12RootSignature* emuGfxSrvRs = nullptr;
+    ID3D12RootSignature* emuGfxOffRs = nullptr;
+    UINT emuGfxOff[kEmuOffDwords] = {};
     BindState gfx, cmp;
     ID3D12RootSignature* retainedComputeRs = nullptr;
+    bool emuCmpUavBound = false;
+    bool emuCmpOffValid = false;
+    UINT emuCmpOff[kEmuOffDwords] = {};
     uint64_t gfxDirty = ~0ull;
     bool opaqueState = false;
     ID3D12DescriptorHeap* heaps[2] = {};
+    ID3D12Resource* lastArgsRes = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS lastArgsVA = 0;
     // States of the emulation buffers in this command list (returned to COMMON at Close).
     D3D12_RESOURCE_STATES scratchState = D3D12_RESOURCE_STATE_COMMON;
-    void clearBindings(ID3D12PipelineState* p, bool skip) {
+    void clearBindings(ID3D12PipelineState* p, bool skip, EmuPso* e) {
         pso = p;
+        emu = e;
+        hwPso = (p && !skip && !e) ? p : nullptr;
         skipping = skip;
-        topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        topo = hwTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         hasIb = false;
+        hwEmuIb = false;
+        hwEmuIbRegion = 0;
+        emuGfxDirty = false;
+        emuGfxSrvRs = nullptr;
+        emuGfxOffRs = nullptr;
         gfx.reset(nullptr);
         cmp.reset(nullptr);
         retainedComputeRs = nullptr;
+        emuCmpUavBound = false;
+        emuCmpOffValid = false;
         gfxDirty = ~0ull;
         opaqueState = false;
         heaps[0] = heaps[1] = nullptr;
+        lastArgsRes = nullptr;
+        lastArgsVA = 0;
     }
-    void reset(ID3D12PipelineState* p, bool skip) {
-        clearBindings(p, skip);
+    void reset(ID3D12PipelineState* p, bool skip, EmuPso* e) {
+        clearBindings(p, skip, e);
         scratchState = D3D12_RESOURCE_STATE_COMMON;
     }
 };
@@ -1604,42 +2015,58 @@ static ClState* Cl(void* list) {
 
 using List = ID3D12GraphicsCommandList6;
 static void RestoreComputeState(List* self, ClState* s);
+static void RestoreGfxAfterEmu(List* self, ClState* s);
 static void ReturnScratchToCommonOnClose(List* self, ClState* s);
 
 static HRESULT STDMETHODCALLTYPE Hk_ClClose(List* self) {
     ClState* s = Cl(self);
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
     ReturnScratchToCommonOnClose(self, s);
     return ORIG(t_clClose, self, decltype(&Hk_ClClose))(self);
 }
 
 static HRESULT STDMETHODCALLTYPE Hk_ClReset(List* self, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
     bool skip = IsSkipTokenPso(pso);
-    Cl(self)->reset(skip ? nullptr : pso, skip);
-    return ORIG(t_clReset, self, decltype(&Hk_ClReset))(self, alloc, skip ? nullptr : pso);
+    EmuPso* e = skip ? nullptr : LookupEmuFast(pso);
+    ID3D12PipelineState* hw = (skip || e) ? nullptr : pso;
+    Cl(self)->reset(skip ? nullptr : pso, skip, e);
+    return ORIG(t_clReset, self, decltype(&Hk_ClReset))(self, alloc, hw);
 }
 
 static void STDMETHODCALLTYPE Hk_ClClearState(List* self, ID3D12PipelineState* pso) {
     bool skip = IsSkipTokenPso(pso);
-    Cl(self)->clearBindings(skip ? nullptr : pso, skip);  // resource barrier states survive ClearState
-    ORIG(t_clClearState, self, decltype(&Hk_ClClearState))(self, skip ? nullptr : pso);
+    EmuPso* e = skip ? nullptr : LookupEmuFast(pso);
+    ID3D12PipelineState* hw = (skip || e) ? nullptr : pso;
+    Cl(self)->clearBindings(skip ? nullptr : pso, skip, e);  // resource barrier states survive ClearState
+    ORIG(t_clClearState, self, decltype(&Hk_ClClearState))(self, hw);
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetPipelineState(List* self, ID3D12PipelineState* pso) {
     ClState* s = Cl(self);
     bool skip = IsSkipTokenPso(pso);
+    EmuPso* e = skip ? nullptr : LookupEmuFast(pso);
     s->skipping = skip;
     s->pso = skip ? nullptr : pso;
-    if (!skip) ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, pso);
+    s->emu = e;
+    // Never bind skip-token or dummy kNullVs mesh PSOs to the hardware command list.
+    if (!skip && !e && s->hwPso != pso) {
+        s->hwPso = pso;
+        ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, pso);
+    }
 }
 
 static void STDMETHODCALLTYPE Hk_ClDrawInstanced(List* self, UINT a, UINT b, UINT c, UINT d) {
-    if (Cl(self)->skipping) return;
+    ClState* s = Cl(self);
+    if (s->skipping) return;
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
     ORIG(t_clDrawInstanced, self, decltype(&Hk_ClDrawInstanced))(self, a, b, c, d);
 }
 
 static void STDMETHODCALLTYPE Hk_ClDrawIndexedInstanced(List* self, UINT a, UINT b, UINT c, INT d, UINT e) {
-    if (Cl(self)->skipping) return;
+    ClState* s = Cl(self);
+    if (s->skipping) return;
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
     ORIG(t_clDrawIndexedInstanced, self, decltype(&Hk_ClDrawIndexedInstanced))(self, a, b, c, d, e);
 }
 
@@ -1647,12 +2074,21 @@ static void STDMETHODCALLTYPE Hk_ClDispatch(List* self, UINT x, UINT y, UINT z) 
     ClState* s = Cl(self);
     if (s->skipping) return;
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->pso && !s->emu && s->hwPso != s->pso) {
+        s->hwPso = s->pso;
+        ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, s->pso);
+    }
     ORIG(t_clDispatch, self, decltype(&Hk_ClDispatch))(self, x, y, z);
 }
 
 static void STDMETHODCALLTYPE Hk_ClExecuteBundle(List* self, ID3D12GraphicsCommandList* bundle) {
     ClState* s = Cl(self);
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
+    s->hwPso = nullptr;
+    s->hwTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    s->hwEmuIb = false;
+    s->emuGfxSrvRs = s->emuGfxOffRs = nullptr;
     s->opaqueState = true;
     ORIG(t_clExecuteBundle, self, decltype(&Hk_ClExecuteBundle))(self, bundle);
 }
@@ -1667,10 +2103,12 @@ static void STDMETHODCALLTYPE Hk_ClSetDescriptorHeaps(List* self, UINT n, ID3D12
     }
     if (s->heaps[0] != next[0] || s->heaps[1] != next[1]) {
         if (s->retainedComputeRs) RestoreComputeState(self, s);
-        for (auto& a : s->gfx.args)
-            if (a.kind == RootArg::Table) a.kind = RootArg::None;
-        for (auto& a : s->cmp.args)
-            if (a.kind == RootArg::Table) a.kind = RootArg::None;
+        for (UINT i = 0; i < s->gfx.count; i++)
+            if (s->gfx.args[i].kind == RootArg::Table) s->gfx.args[i].kind = RootArg::None;
+        for (UINT i = 0; i < s->cmp.count; i++)
+            if (s->cmp.args[i].kind == RootArg::Table) s->cmp.args[i].kind = RootArg::None;
+        s->emuGfxSrvRs = nullptr;
+        s->emuCmpUavBound = false;
         s->gfxDirty = ~0ull;
         s->heaps[0] = next[0];
         s->heaps[1] = next[1];
@@ -1679,13 +2117,15 @@ static void STDMETHODCALLTYPE Hk_ClSetDescriptorHeaps(List* self, UINT n, ID3D12
 }
 
 static void STDMETHODCALLTYPE Hk_ClSetProtectedResourceSession(List* self, ID3D12ProtectedResourceSession* session) {
-    Cl(self)->clearBindings(nullptr, false);
+    Cl(self)->clearBindings(nullptr, false, nullptr);
     ORIG(t_clSetProtectedResourceSession, self, decltype(&Hk_ClSetProtectedResourceSession))(self, session);
 }
 
 static void STDMETHODCALLTYPE Hk_ClInitializeMetaCommand(List* self, ID3D12MetaCommand* cmd, const void* p, SIZE_T sz) {
     ClState* s = Cl(self);
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
+    s->hwPso = nullptr;
     s->opaqueState = true;
     ORIG(t_clInitializeMetaCommand, self, decltype(&Hk_ClInitializeMetaCommand))(self, cmd, p, sz);
 }
@@ -1693,6 +2133,8 @@ static void STDMETHODCALLTYPE Hk_ClInitializeMetaCommand(List* self, ID3D12MetaC
 static void STDMETHODCALLTYPE Hk_ClExecuteMetaCommand(List* self, ID3D12MetaCommand* cmd, const void* p, SIZE_T sz) {
     ClState* s = Cl(self);
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
+    s->hwPso = nullptr;
     s->opaqueState = true;
     ORIG(t_clExecuteMetaCommand, self, decltype(&Hk_ClExecuteMetaCommand))(self, cmd, p, sz);
 }
@@ -1701,6 +2143,10 @@ static void STDMETHODCALLTYPE Hk_ClDispatchRays(List* self, const D3D12_DISPATCH
     ClState* s = Cl(self);
     if (s->skipping) return;
     if (s->retainedComputeRs) RestoreComputeState(self, s);
+    if (s->pso && !s->emu && s->hwPso != s->pso) {
+        s->hwPso = s->pso;
+        ORIG(t_clSetPipelineState, self, decltype(&Hk_ClSetPipelineState))(self, s->pso);
+    }
     ORIG(t_clDispatchRays, self, decltype(&Hk_ClDispatchRays))(self, desc);
 }
 
@@ -1717,6 +2163,8 @@ static void STDMETHODCALLTYPE Hk_ClRSSetShadingRateImage(List* self, ID3D12Resou
 static void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(List* self, ID3D12RootSignature* rs) {
     ClState* s = Cl(self);
     s->retainedComputeRs = nullptr;
+    s->emuCmpUavBound = false;
+    s->emuCmpOffValid = false;
     s->gfxDirty = ~0ull;
     s->cmp.reset(rs);
     ORIG(t_clSetComputeRootSignature, self, decltype(&Hk_ClSetComputeRootSignature))(self, rs);
@@ -1725,6 +2173,8 @@ static void STDMETHODCALLTYPE Hk_ClSetComputeRootSignature(List* self, ID3D12Roo
 static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12RootSignature* rs) {
     ClState* s = Cl(self);
     if (s->gfx.rs != rs) s->gfxDirty = ~0ull;
+    s->emuGfxSrvRs = nullptr;
+    s->emuGfxOffRs = nullptr;
     s->gfx.reset(rs);
     ORIG(t_clSetGraphicsRootSignature, self, decltype(&Hk_ClSetGraphicsRootSignature))(self, rs);
 }
@@ -1743,10 +2193,10 @@ static void STDMETHODCALLTYPE Hk_ClSetGraphicsRootSignature(List* self, ID3D12Ro
         ((decltype(&Name))OrigFor(t_clSetRoot[slot - 31], self))Call;                              \
     }
 
-#define TABLE_REC { auto& a = bs.at(i); a.kind = RootArg::Table; a.value = h.ptr; }
-#define C1_REC { auto& a = bs.at(i); a.kind = RootArg::Consts; if (a.consts.size() <= off) a.consts.resize(off + 1); a.consts[off] = v; }
-#define CN_REC { auto& a = bs.at(i); a.kind = RootArg::Consts; if (a.consts.size() < off + n) a.consts.resize(off + n); memcpy(a.consts.data() + off, p, n * 4); }
-#define VA_REC(K) { auto& a = bs.at(i); a.kind = RootArg::K; a.value = va; }
+#define TABLE_REC { if (i < kMaxRootSlots) { auto& a = bs.at(i); a.kind = RootArg::Table; a.value = h.ptr; } }
+#define C1_REC { if (i < kMaxRootSlots && off < kMaxRootSlots) { auto& a = bs.at(i); if (a.kind != RootArg::Consts) { a.kind = RootArg::Consts; a.numConsts = 0; } if (a.numConsts <= off) { memset(a.consts + a.numConsts, 0, (off + 1 - a.numConsts) * 4); a.numConsts = (uint8_t)(off + 1); } a.consts[off] = v; } }
+#define CN_REC { if (i < kMaxRootSlots && off < kMaxRootSlots) { UINT _n = (off + n <= kMaxRootSlots) ? n : (kMaxRootSlots - off); auto& a = bs.at(i); if (a.kind != RootArg::Consts) { a.kind = RootArg::Consts; a.numConsts = 0; } if (a.numConsts < off) memset(a.consts + a.numConsts, 0, (off - a.numConsts) * 4); if (a.numConsts < off + _n) a.numConsts = (uint8_t)(off + _n); memcpy(a.consts + off, p, _n * 4); } }
+#define VA_REC(K) { if (i < kMaxRootSlots) { auto& a = bs.at(i); a.kind = RootArg::K; a.value = va; } }
 
 ROOT_SETTER(Hk_CSetTable, 31, false, (List* self, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h), TABLE_REC, (self, i, h))
 ROOT_SETTER(Hk_GSetTable, 32, true, (List* self, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h), TABLE_REC, (self, i, h))
@@ -1762,7 +2212,9 @@ ROOT_SETTER(Hk_CSetUav, 41, false, (List* self, UINT i, D3D12_GPU_VIRTUAL_ADDRES
 ROOT_SETTER(Hk_GSetUav, 42, true, (List* self, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va), VA_REC(Uav), (self, i, va))
 
 static void STDMETHODCALLTYPE Hk_ClIASetPrimitiveTopology(List* self, D3D12_PRIMITIVE_TOPOLOGY t) {
-    Cl(self)->topo = t;
+    ClState* s = Cl(self);
+    s->topo = t;
+    s->hwTopo = t;
     ORIG(t_clIASetPrimitiveTopology, self, decltype(&Hk_ClIASetPrimitiveTopology))(self, t);
 }
 
@@ -1770,6 +2222,7 @@ static void STDMETHODCALLTYPE Hk_ClIASetIndexBuffer(List* self, const D3D12_INDE
     ClState* s = Cl(self);
     s->hasIb = v != nullptr;
     if (v) s->ib = *v;
+    s->hwEmuIb = false;
     ORIG(t_clIASetIndexBuffer, self, decltype(&Hk_ClIASetIndexBuffer))(self, v);
 }
 
@@ -1791,13 +2244,14 @@ constexpr UINT kProfWindow = 8192;             // draws per profile report
 
 struct EmuDev {
     std::mutex mu;
-    bool tried = false, ok = false;
+    std::atomic<int> state{0};  // 0 = untried, 1 = ready, -1 = failed (lock-free hot check)
     ID3D12Device* dev = nullptr;
     ID3D12Resource* scratch = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS scratchVA = 0;
     ID3D12CommandSignature* dispatchSig = nullptr;     // {DISPATCH}, stride 12: the game's own arguments
     ID3D12CommandSignature* drawIndexedSig = nullptr;  // {DRAW_INDEXED}
     ID3D12Resource* upload = nullptr;                  // upload heap, persistently mapped
+    D3D12_GPU_VIRTUAL_ADDRESS uploadVA = 0;
     UINT* uploadPtr = nullptr;
     std::atomic<UINT> uploadHead{0};
     ID3D12Resource* stats = nullptr;                   // readback heap
@@ -1837,20 +2291,25 @@ static ID3D12Resource* MakeBuffer(ID3D12Device* d, UINT64 size) {
     return r;
 }
 
-static bool EmuInit(List* list) {
+static bool EmuInitSlow(List* list) {
     std::lock_guard<std::mutex> lk(g_emu.mu);
-    if (g_emu.tried) return g_emu.ok;
-    g_emu.tried = true;
+    int cur = g_emu.state.load(std::memory_order_relaxed);
+    if (cur != 0) return cur > 0;
+    auto fail = [] {
+        g_emu.state.store(-1, std::memory_order_release);
+        return false;
+    };
     ID3D12Device* d = nullptr;
-    if (FAILED(list->GetDevice(IID_PPV_ARGS(&d)))) return false;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&d)))) return fail();
     g_emu.dev = d;
     g_emu.scratch = MakeBuffer(d, kScratchCap + kScratchTrash);
     g_emu.upload = MakeHeapBuffer(d, D3D12_HEAP_TYPE_UPLOAD, kUploadSlots * 16, D3D12_RESOURCE_STATE_GENERIC_READ);
     g_emu.stats = MakeHeapBuffer(d, D3D12_HEAP_TYPE_READBACK, kStatSlots * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
                                  D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!g_emu.scratch || !g_emu.upload || !g_emu.stats) return false;
+    if (!g_emu.scratch || !g_emu.upload || !g_emu.stats) return fail();
     g_emu.scratch->SetName(L"meshemu scratch");
     g_emu.scratchVA = g_emu.scratch->GetGPUVirtualAddress();
+    g_emu.uploadVA = g_emu.upload->GetGPUVirtualAddress();
     D3D12_RANGE none = {0, 0};
     g_emu.upload->Map(0, &none, (void**)&g_emu.uploadPtr);
     g_emu.stats->Map(0, nullptr, (void**)&g_emu.statsPtr);
@@ -1881,17 +2340,22 @@ static bool EmuInit(List* list) {
     D3D12_COMMAND_SIGNATURE_DESC xsd = {12, 1, &xa, 0};
     if (FAILED(hr = d->CreateCommandSignature(&xsd, nullptr, IID_PPV_ARGS(&g_emu.dispatchSig)))) {
         Log("dispatch command signature failed %08x", hr);
-        return false;
+        return fail();
     }
     D3D12_INDIRECT_ARGUMENT_DESC da = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED};
     D3D12_COMMAND_SIGNATURE_DESC dsd = {sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 1, &da, 0};
     if (FAILED(hr = d->CreateCommandSignature(&dsd, nullptr, IID_PPV_ARGS(&g_emu.drawIndexedSig)))) {
         Log("draw-indexed command signature failed %08x", hr);
-        return false;
+        return fail();
     }
-    g_emu.ok = true;
+    g_emu.state.store(1, std::memory_order_release);
     Log("emulation resources ready: scratch %llu MB", (unsigned long long)(kScratchCap >> 20));
     return true;
+}
+
+static inline bool EmuInit(List* list) {
+    int st = g_emu.state.load(std::memory_order_acquire);
+    return st != 0 ? (st > 0) : EmuInitSlow(list);
 }
 
 // Original (unhooked) command list calls.
@@ -1948,15 +2412,15 @@ static void ReturnScratchToCommonOnClose(List* self, ClState* s) {
 // Bind graphics root arguments as compute root arguments (same root signature).
 static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& b) {
     CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, rs);
-    for (UINT i = 0; i < b.args.size(); i++) {
+    for (UINT i = 0; i < b.count; i++) {
         const RootArg& a = b.args[i];
         switch (a.kind) {
         case RootArg::Table:
             ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
             break;
         case RootArg::Consts:
-            if (!a.consts.empty())
-                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
+            if (a.numConsts)
+                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, a.numConsts, a.consts, 0);
             break;
         case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
         case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
@@ -1969,8 +2433,27 @@ static void BindAsCompute(List* self, ID3D12RootSignature* rs, const BindState& 
 static void RestoreComputeState(List* self, ClState* s) {
     if (!s->retainedComputeRs) return;
     s->retainedComputeRs = nullptr;
+    s->emuCmpUavBound = false;
+    s->emuCmpOffValid = false;
     s->gfxDirty = ~0ull;
     if (s->cmp.rs) BindAsCompute(self, s->cmp.rs, s->cmp);
+}
+
+static void RestoreGfxAfterEmu(List* self, ClState* s) {
+    if (!s->emuGfxDirty) return;
+    s->emuGfxDirty = false;
+    if (s->pso && !s->skipping && !s->emu && s->hwPso != s->pso) {
+        SetPso(self, s->pso);
+        s->hwPso = s->pso;
+    }
+    if (s->hwEmuIb) {
+        CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, s->hasIb ? &s->ib : nullptr);
+        s->hwEmuIb = false;
+    }
+    if (s->topo != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED && s->hwTopo != s->topo) {
+        CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, s->topo);
+        s->hwTopo = s->topo;
+    }
 }
 
 // Retains emulation compute root signature & bindings across consecutive emulated draws on direct lists,
@@ -1980,26 +2463,28 @@ static void BindEmuCompute(List* self, ClState* s, EmuPso* e) {
     bool sameRs = canRetain && (s->retainedComputeRs == e->computeRs);
     if (!sameRs) {
         CL_ORIG(t_clSetComputeRootSignature, Hk_ClSetComputeRootSignature)(self, e->computeRs);
+        s->emuCmpUavBound = false;
+        s->emuCmpOffValid = false;
     }
-    UINT limit = (e->emuUav >= 0 && (UINT)e->emuUav < (UINT)s->gfx.args.size())
-                     ? (UINT)e->emuUav
-                     : (UINT)s->gfx.args.size();
+    UINT limit = (e->emuUav >= 0 && (UINT)e->emuUav < s->gfx.count) ? (UINT)e->emuUav : s->gfx.count;
     uint64_t mask = sameRs ? s->gfxDirty : ~0ull;
-    for (UINT i = 0; i < limit; i++) {
-        if (i < 64 && !((mask >> i) & 1ull)) continue;
-        const RootArg& a = s->gfx.args[i];
-        switch (a.kind) {
-        case RootArg::Table:
-            ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
-            break;
-        case RootArg::Consts:
-            if (!a.consts.empty())
-                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, (UINT)a.consts.size(), a.consts.data(), 0);
-            break;
-        case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
-        case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
-        case RootArg::Uav: ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, i, a.value); break;
-        default: break;
+    if (mask) {
+        for (UINT i = 0; i < limit; i++) {
+            if (i < 64 && !((mask >> i) & 1ull)) continue;
+            const RootArg& a = s->gfx.args[i];
+            switch (a.kind) {
+            case RootArg::Table:
+                ((decltype(&Hk_CSetTable))OrigFor(t_clSetRoot[0], self))(self, i, D3D12_GPU_DESCRIPTOR_HANDLE{a.value});
+                break;
+            case RootArg::Consts:
+                if (a.numConsts)
+                    ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, i, a.numConsts, a.consts, 0);
+                break;
+            case RootArg::Cbv: ((decltype(&Hk_CSetCbv))OrigFor(t_clSetRoot[6], self))(self, i, a.value); break;
+            case RootArg::Srv: ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, i, a.value); break;
+            case RootArg::Uav: ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, i, a.value); break;
+            default: break;
+            }
         }
     }
     if (canRetain) {
@@ -2007,15 +2492,17 @@ static void BindEmuCompute(List* self, ClState* s, EmuPso* e) {
         s->gfxDirty = 0;
     } else {
         s->retainedComputeRs = nullptr;
+        s->emuCmpUavBound = false;
+        s->emuCmpOffValid = false;
     }
 }
 
-static void RestoreAfterEmu(List* self, ClState* s) {
-    if (s->pso && !s->skipping) SetPso(self, s->pso);
-    CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, s->hasIb ? &s->ib : nullptr);
-    if (!s->retainedComputeRs && s->cmp.rs) BindAsCompute(self, s->cmp.rs, s->cmp);
-    if (s->topo != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
-        CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, s->topo);
+static void FinishEmuDrawBatch(List* self, ClState* s) {
+    if (s->type != D3D12_COMMAND_LIST_TYPE_DIRECT || s->opaqueState) {
+        if (s->retainedComputeRs) RestoreComputeState(self, s);
+        else if (s->cmp.rs) BindAsCompute(self, s->cmp.rs, s->cmp);
+        RestoreGfxAfterEmu(self, s);
+    }
 }
 
 static std::atomic<uint64_t> g_skippedDispatchMesh{0}, g_skippedIndirect{0}, g_emulatedIndirect{0}, g_emulatedDirect{0};
@@ -2108,16 +2595,16 @@ static void SampleDrawSize(List* self, EmuPso* e) {
 static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT z) {
     ClState* s = Cl(self);
     if (s->skipping) return;
-    EmuPso* e = FindEmu(s->pso);
+    EmuPso* e = s->emu ? s->emu : (s->emu = LookupEmuFast(s->pso));
     if (!EmuReady(self, s, e)) {
-        if ((g_skippedDispatchMesh.fetch_add(1) & 0xffff) == 0)
+        if ((g_skippedDispatchMesh.fetch_add(1, std::memory_order_relaxed) & 0xffff) == 0)
             Log("DispatchMesh skipped (%s pipeline), total %llu", e ? "null" : "unknown",
-                (unsigned long long)g_skippedDispatchMesh.load());
+                (unsigned long long)g_skippedDispatchMesh.load(std::memory_order_relaxed));
         return;
     }
     UINT64 groups = (UINT64)x * y * z;
     if (!groups) return;
-    g_emulatedDirect.fetch_add(1);
+    g_emulatedDirect.fetch_add(1, std::memory_order_relaxed);
 
     // A dispatch larger than scratch holds (maxGroups) is split into chunks of whole xy slices, x rows or x
     // runs, each its own cs + draw with chunk-local group ids; the group offset constants (ABI v10) give the
@@ -2132,45 +2619,67 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
               e->maxGroups, (unsigned long long)((x + cx - 1) / cx) * ((y + cy - 1) / cy) * ((z + cz - 1) / cz),
               cx, cy, cz);
     }
-    using DispatchFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
-    using DrawIdxFn = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT, INT, UINT);
     for (UINT oz = 0; oz < z; oz += cz)
         for (UINT oy = 0; oy < y; oy += cy)
             for (UINT ox = 0; ox < x; ox += cx) {
                 UINT n[3] = {(std::min)(cx, x - ox), (std::min)(cy, y - oy), (std::min)(cz, z - oz)};
                 UINT o[3] = {ox, oy, oz};
-                UINT slot = g_emu.uploadHead.fetch_add(1) % kUploadSlots;
+                UINT slot = g_emu.uploadHead.fetch_add(1, std::memory_order_relaxed) % kUploadSlots;
                 UINT* dims = g_emu.uploadPtr + slot * 4;
                 dims[0] = n[0];
                 dims[1] = n[1];
                 dims[2] = n[2];
-                D3D12_GPU_VIRTUAL_ADDRESS dimsVA = g_emu.upload->GetGPUVirtualAddress() + slot * 16;
+                D3D12_GPU_VIRTUAL_ADDRESS dimsVA = g_emu.uploadVA + slot * 16;
 
                 UINT64 prof = ProfBegin(self);
                 ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                SetPso(self, e->cs);
+                if (s->hwPso != e->cs) { SetPso(self, e->cs); s->hwPso = e->cs; }
                 BindEmuCompute(self, s, e);
-                ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
+                if (!s->emuCmpUavBound) {
+                    ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
+                    s->emuCmpUavBound = (s->retainedComputeRs != nullptr);
+                }
                 ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, dimsVA);
-                ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, o, 0);
-                ((DispatchFn)ClVt(self, kClDispatch))(self, n[0], n[1], n[2]);
+                if (!s->emuCmpOffValid || s->emuCmpOff[0] != o[0] || s->emuCmpOff[1] != o[1] || s->emuCmpOff[2] != o[2]) {
+                    ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, o, 0);
+                    if (s->retainedComputeRs) {
+                        s->emuCmpOff[0] = o[0]; s->emuCmpOff[1] = o[1]; s->emuCmpOff[2] = o[2];
+                        s->emuCmpOffValid = true;
+                    }
+                }
+                CL_ORIG(t_clDispatch, Hk_ClDispatch)(self, n[0], n[1], n[2]);
                 ProfMark(self, prof, 1);
 
                 ToStates(self, s, kScratchRead);
-                SetPso(self, e->gfx);
-                CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                D3D12_INDEX_BUFFER_VIEW ibv = {g_emu.scratchVA, e->idxRegion, DXGI_FORMAT_R32_UINT};
-                CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
-                ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, g_emu.scratchVA);
+                if (s->hwPso != e->gfx) { SetPso(self, e->gfx); s->hwPso = e->gfx; }
+                s->emuGfxDirty = true;
+                if (s->hwTopo != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+                    CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    s->hwTopo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                }
+                if (!s->hwEmuIb || s->hwEmuIbRegion != e->idxRegion) {
+                    D3D12_INDEX_BUFFER_VIEW ibv = {g_emu.scratchVA, e->idxRegion, DXGI_FORMAT_R32_UINT};
+                    CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
+                    s->hwEmuIb = true;
+                    s->hwEmuIbRegion = e->idxRegion;
+                }
+                if (s->emuGfxSrvRs != e->rs) {
+                    ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, g_emu.scratchVA);
+                    s->emuGfxSrvRs = e->rs;
+                }
                 // ABI v7: a mesh shader run as the VS reads the dispatch size to split SV_VertexID into group
                 // coordinates (chunk-local; v10 adds the offset).
                 ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuArgs, dimsVA);
-                ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, o, 0);
+                if (s->emuGfxOffRs != e->rs || s->emuGfxOff[0] != o[0] || s->emuGfxOff[1] != o[1] || s->emuGfxOff[2] != o[2]) {
+                    ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, o, 0);
+                    s->emuGfxOffRs = e->rs;
+                    s->emuGfxOff[0] = o[0]; s->emuGfxOff[1] = o[1]; s->emuGfxOff[2] = o[2];
+                }
                 UINT draw = n[0] * n[1] * n[2] * e->maxPrims * 3;
-                ((DrawIdxFn)ClVt(self, kClDrawIndexedInstanced))(self, draw, 1, 0, 0, 0);
+                CL_ORIG(t_clDrawIndexedInstanced, Hk_ClDrawIndexedInstanced)(self, draw, 1, 0, 0, 0);
                 ProfMark(self, prof, 2);
             }
-    RestoreAfterEmu(self, s);
+    FinishEmuDrawBatch(self, s);
 }
 
 // ExecuteIndirect(DISPATCH_MESH) without a count buffer: each command is
@@ -2183,69 +2692,92 @@ static const UINT kNoOffset[kEmuOffDwords] = {};
 static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, UINT maxCount, ID3D12Resource* args,
                             UINT64 argsOff) {
     auto ei = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));
-    D3D12_GPU_VIRTUAL_ADDRESS argsVA = args->GetGPUVirtualAddress() + argsOff;
+    if (s->lastArgsRes != args) {
+        s->lastArgsRes = args;
+        s->lastArgsVA = args->GetGPUVirtualAddress();
+    }
+    D3D12_GPU_VIRTUAL_ADDRESS argsVA = s->lastArgsVA + argsOff;
     for (UINT k = 0; k < maxCount; k++) {
-        g_emulatedIndirect.fetch_add(1);
+        g_emulatedIndirect.fetch_add(1, std::memory_order_relaxed);
         UINT64 off = argsOff + (UINT64)k * argStride;
+        D3D12_GPU_VIRTUAL_ADDRESS recVA = argsVA + (UINT64)k * argStride;
         UINT64 prof = ProfBegin(self);
         ToStates(self, s, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        SetPso(self, e->cs);
+        if (s->hwPso != e->cs) { SetPso(self, e->cs); s->hwPso = e->cs; }
         BindEmuCompute(self, s, e);
-        ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
-        ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, argsVA + (UINT64)k * argStride);
-        ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, kNoOffset, 0);
+        if (!s->emuCmpUavBound) {
+            ((decltype(&Hk_CSetUav))OrigFor(t_clSetRoot[10], self))(self, e->emuUav, g_emu.scratchVA);
+            s->emuCmpUavBound = (s->retainedComputeRs != nullptr);
+        }
+        ((decltype(&Hk_CSetSrv))OrigFor(t_clSetRoot[8], self))(self, e->emuArgs, recVA);
+        if (!s->emuCmpOffValid || s->emuCmpOff[0] != 0 || s->emuCmpOff[1] != 0 || s->emuCmpOff[2] != 0) {
+            ((decltype(&Hk_CSetCN))OrigFor(t_clSetRoot[4], self))(self, e->emuOff, kEmuOffDwords, kNoOffset, 0);
+            if (s->retainedComputeRs) {
+                s->emuCmpOff[0] = s->emuCmpOff[1] = s->emuCmpOff[2] = 0;
+                s->emuCmpOffValid = true;
+            }
+        }
         ei(self, g_emu.dispatchSig, 1, args, off, nullptr, 0);
         ProfMark(self, prof, 1);
 
         ToStates(self, s, kScratchRead);
         SampleDrawSize(self, e);
-        SetPso(self, e->gfx);
-        CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        D3D12_INDEX_BUFFER_VIEW ibv = {g_emu.scratchVA, e->idxRegion, DXGI_FORMAT_R32_UINT};
-        CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
-        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, g_emu.scratchVA);
-        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuArgs, argsVA + (UINT64)k * argStride);
-        ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, kNoOffset, 0);
+        if (s->hwPso != e->gfx) { SetPso(self, e->gfx); s->hwPso = e->gfx; }
+        s->emuGfxDirty = true;
+        if (s->hwTopo != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+            CL_ORIG(t_clIASetPrimitiveTopology, Hk_ClIASetPrimitiveTopology)(self, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            s->hwTopo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        }
+        if (!s->hwEmuIb || s->hwEmuIbRegion != e->idxRegion) {
+            D3D12_INDEX_BUFFER_VIEW ibv = {g_emu.scratchVA, e->idxRegion, DXGI_FORMAT_R32_UINT};
+            CL_ORIG(t_clIASetIndexBuffer, Hk_ClIASetIndexBuffer)(self, &ibv);
+            s->hwEmuIb = true;
+            s->hwEmuIbRegion = e->idxRegion;
+        }
+        if (s->emuGfxSrvRs != e->rs) {
+            ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuSrv, g_emu.scratchVA);
+            s->emuGfxSrvRs = e->rs;
+        }
+        ((decltype(&Hk_GSetSrv))OrigFor(t_clSetRoot[9], self))(self, e->emuArgs, recVA);
+        if (s->emuGfxOffRs != e->rs || s->emuGfxOff[0] != 0 || s->emuGfxOff[1] != 0 || s->emuGfxOff[2] != 0) {
+            ((decltype(&Hk_GSetCN))OrigFor(t_clSetRoot[5], self))(self, e->emuOff, kEmuOffDwords, kNoOffset, 0);
+            s->emuGfxOffRs = e->rs;
+            s->emuGfxOff[0] = s->emuGfxOff[1] = s->emuGfxOff[2] = 0;
+        }
         ei(self, g_emu.drawIndexedSig, 1, g_emu.scratch, kDrawArgs, args, off);
         ProfMark(self, prof, 2);
     }
-    RestoreAfterEmu(self, s);
+    FinishEmuDrawBatch(self, s);
 }
 
 static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSignature* sig, UINT maxCount,
                                                    ID3D12Resource* args, UINT64 argsOff, ID3D12Resource* count,
                                                    UINT64 countOff) {
-    bool mesh = false;
     UINT stride = 0;
-    {
-        std::shared_lock<std::shared_mutex> lk(g_sigMu);
-        auto it = g_meshSigs.find(sig);
-        if (it != g_meshSigs.end()) {
-            mesh = true;
-            stride = it->second;
-        }
-    }
+    bool mesh = LookupMeshSig(sig, stride);
     ClState* s = Cl(self);
     if (!mesh) {
         if (s->skipping) return;
         if (s->retainedComputeRs) RestoreComputeState(self, s);
+        if (s->emuGfxDirty) RestoreGfxAfterEmu(self, s);
         ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect))(self, sig, maxCount, args, argsOff, count, countOff);
         return;
     }
     if (s->skipping) return;
-    EmuPso* e = FindEmu(s->pso);
+    EmuPso* e = s->emu ? s->emu : (s->emu = LookupEmuFast(s->pso));
     if (count) LOG_N(10, "ExecuteIndirect(DispatchMesh) with a count buffer is not supported; skipped");
     if (stride && maxCount && maxCount <= 64 && !count && EmuReady(self, s, e)) {
         LOG_N(30, "ExecuteIndirect(DispatchMesh) emulated: ms=%s maxCount=%u", e->ms.c_str(), maxCount);
         EmulateIndirect(self, s, e, stride, maxCount, args, argsOff);
-        if ((g_emulatedIndirect.load() & 0x1ffff) == 0)
-            Log("emulated ExecuteIndirect: %llu, skipped: %llu", (unsigned long long)g_emulatedIndirect.load(),
-                (unsigned long long)g_skippedIndirect.load());
+        if ((g_emulatedIndirect.load(std::memory_order_relaxed) & 0x1ffff) == 0)
+            Log("emulated ExecuteIndirect: %llu, skipped: %llu",
+                (unsigned long long)g_emulatedIndirect.load(std::memory_order_relaxed),
+                (unsigned long long)g_skippedIndirect.load(std::memory_order_relaxed));
         return;
     }
-    if ((g_skippedIndirect.fetch_add(1) & 0xfff) == 0)
+    if ((g_skippedIndirect.fetch_add(1, std::memory_order_relaxed) & 0xfff) == 0)
         Log("ExecuteIndirect(DispatchMesh) skipped (%s), total %llu", !e ? "unknown pipeline" : !e->ready ? "null pipeline" : "other",
-            (unsigned long long)g_skippedIndirect.load());
+            (unsigned long long)g_skippedIndirect.load(std::memory_order_relaxed));
 }
 
 static void HookCommandList(void* obj) {
@@ -2283,13 +2815,15 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList(ID3D12Device* self, UINT n
                                                       ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso,
                                                       REFIID riid, void** out) {
     bool skip = IsSkipTokenPso(pso);
+    EmuPso* e = skip ? nullptr : LookupEmuFast(pso);
+    ID3D12PipelineState* hw = (skip || e) ? nullptr : pso;
     HRESULT hr = ORIG(t_devCreateCommandList, self, decltype(&Hk_CreateCommandList))(
-        self, node, type, alloc, skip ? nullptr : pso, riid, out);
+        self, node, type, alloc, hw, riid, out);
     if (SUCCEEDED(hr) && out && *out && type != D3D12_COMMAND_LIST_TYPE_COPY) {
         HookCommandList(*out);
         ClState* s = Cl(*out);
         s->type = type;
-        s->reset(skip ? nullptr : pso, skip);
+        s->reset(skip ? nullptr : pso, skip, e);
     }
     return hr;
 }
@@ -2301,7 +2835,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandList1(ID3D12Device4* self, UINT
         HookCommandList(*out);
         ClState* s = Cl(*out);
         s->type = type;
-        s->reset(nullptr, false);
+        s->reset(nullptr, false, nullptr);
     }
     return hr;
 }

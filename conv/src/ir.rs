@@ -235,19 +235,238 @@ fn ensure_type(m: &mut Module, name: &str, body: &str) {
     }
 }
 
-/// The validator rejects declared but unused external functions (e.g. a store type a rewrite no longer
-/// emits): drop every declaration whose function is not called.
+/// The validator rejects declared but unused external functions or `internal` global constants (e.g. a
+/// store type or constant table a rewrite/DCE pass no longer references): drop any unused ones.
 fn drop_unused_decls(lines: Vec<String>) -> Vec<String> {
     let call = re!(r"@([\w.$]+)\(");
-    let mut used = HashSet::new();
-    for ln in &lines {
+    let internal_glob = re!(r#"^(@(?:"[^"]+"|[\w.$]+))\s*=\s*internal\b"#);
+    let mut used_calls = HashSet::new();
+    let mut glob_defs: Vec<(usize, String)> = Vec::new();
+    for (idx, ln) in lines.iter().enumerate() {
+        if let Some(c) = internal_glob.captures(ln) {
+            glob_defs.push((idx, c[1].to_string()));
+            continue;
+        }
         if !ln.starts_with("declare") {
-            used.extend(call.captures_iter(ln).map(|c| c[1].to_string()));
+            used_calls.extend(call.captures_iter(ln).map(|c| c[1].to_string()));
         }
     }
-    lines.into_iter()
-        .filter(|ln| !ln.starts_with("declare") || used.contains(&call.captures(ln).unwrap()[1]))
+    let mut unused_glob_lines = HashSet::new();
+    for (def_idx, sym) in &glob_defs {
+        let referenced = lines.iter().enumerate().any(|(i, ln)| i != *def_idx && ln.contains(sym.as_str()));
+        if !referenced {
+            unused_glob_lines.insert(*def_idx);
+        }
+    }
+    lines.into_iter().enumerate()
+        .filter(|(i, ln)| {
+            if unused_glob_lines.contains(i) {
+                return false;
+            }
+            !ln.starts_with("declare") || used_calls.contains(&call.captures(ln).unwrap()[1])
+        })
+        .map(|(_, ln)| ln)
         .collect()
+}
+
+/// Eliminates dead SSA instructions (such as dropped vertex math in index-only CS or dropped primitive
+/// unpacking in VS mode) and collapses empty phi-free basic blocks inside `define void @<entry>()`.
+fn dce_entry_fn(lines: Vec<String>, define_prefix: &str) -> Vec<String> {
+    let Some(s) = lines.iter().position(|ln| ln.starts_with(define_prefix)) else {
+        return drop_unused_decls(lines);
+    };
+    let Some(e) = (s..lines.len()).find(|&k| lines[k].starts_with('}')) else {
+        return drop_unused_decls(lines);
+    };
+
+    // Rename unnamed numeric SSA labels/values (%12 -> %v12, ; <label>:31 -> b31:) so removing dead
+    // definitions preserves valid LLVM textual IR without renumbering.
+    let lbl_num = re!(r"^; <label>:(\d+)");
+    let br_lbl_num = re!(r"label %(\d+)\b");
+    let phi_lbl_num = re!(r"(\[\s*[^,\[\]]+,\s*)%(\d+)\b");
+    let val_num = re!(r"%(\d+)\b");
+
+    let mut body: Vec<String> = Vec::with_capacity(e - s);
+    for raw in &lines[s + 1..e] {
+        if let Some(c) = lbl_num.captures(raw) {
+            body.push(format!("b{}:", &c[1]));
+            continue;
+        }
+        let code = raw.split(';').next().unwrap_or("").trim_end();
+        if code.trim().is_empty() {
+            continue;
+        }
+        let c1 = br_lbl_num.replace_all(code, "label %b$1");
+        let c2 = phi_lbl_num.replace_all(&c1, "${1}%b$2");
+        let c3 = val_num.replace_all(&c2, "%v$1");
+        body.push(c3.into_owned());
+    }
+
+    let def_re = re!(r"^\s*(%[\w.]+)\s*=\s*(.*)$");
+    let use_re = re!(r"%[\w.]+");
+    let br_same_re = re!(r"^(\s*)br i1 %[\w.]+, label (%[\w.]+), label (%[\w.]+)$");
+    let phi_pred_re = re!(r"\[\s*[^,\[\]]+,\s*(%[\w.]+)\s*\]");
+
+    loop {
+        let mut changed = false;
+
+        // 1. Backward SSA dead-value elimination (never removes void calls, atomics, counters, or terminators).
+        let mut used: HashSet<String> = HashSet::new();
+        for ln in &body {
+            let rhs = match def_re.captures(ln) {
+                Some(c) => c.get(2).unwrap().as_str(),
+                None => ln.as_str(),
+            };
+            for m in use_re.find_iter(rhs) {
+                used.insert(m.as_str().to_string());
+            }
+        }
+        body.retain(|ln| {
+            if let Some(c) = def_re.captures(ln) {
+                let lhs = c.get(1).unwrap().as_str();
+                let rhs = c.get(2).unwrap().as_str();
+                if !used.contains(lhs)
+                    && !rhs.contains("@dx.op.atomic")
+                    && !rhs.contains("@dx.op.bufferUpdateCounter")
+                {
+                    changed = true;
+                    return false;
+                }
+            }
+            true
+        });
+
+        // 2. Partition into basic blocks to identify blocks with phi instructions and phi predecessor refs.
+        let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+        let mut cur_lbl = "%0".to_string();
+        let mut cur_ins: Vec<String> = Vec::new();
+        for ln in &body {
+            let trimmed = ln.trim();
+            if !ln.starts_with(' ') && !ln.starts_with('\t') && trimmed.ends_with(':') {
+                blocks.push((cur_lbl, cur_ins));
+                cur_lbl = format!("%{}", &trimmed[..trimmed.len() - 1]);
+                cur_ins = Vec::new();
+            } else {
+                cur_ins.push(ln.clone());
+            }
+        }
+        blocks.push((cur_lbl, cur_ins));
+
+        let mut blocks_with_phi: HashSet<String> = HashSet::new();
+        let mut phi_preds: HashSet<String> = HashSet::new();
+        for (bl, ins) in &blocks {
+            for ln in ins {
+                if ln.contains(" = phi ") {
+                    blocks_with_phi.insert(bl.clone());
+                    for c in phi_pred_re.captures_iter(ln) {
+                        phi_preds.insert(c[1].to_string());
+                    }
+                }
+            }
+        }
+
+        // 3. Redirect trivial jump-only blocks (`B: br label %T`) when neither B nor T participates in phis.
+        let mut redir: HashMap<String, String> = HashMap::new();
+        for (bl, ins) in blocks.iter().skip(1) {
+            if ins.len() == 1 {
+                let t = ins[0].trim();
+                if let Some(tgt) = t.strip_prefix("br label ") {
+                    let tgt = tgt.trim();
+                    if tgt.starts_with('%')
+                        && tgt != bl
+                        && !phi_preds.contains(bl)
+                        && !blocks_with_phi.contains(tgt)
+                    {
+                        redir.insert(bl.clone(), tgt.to_string());
+                    }
+                }
+            }
+        }
+        if !redir.is_empty() {
+            // Resolve chains B1 -> B2 -> T (avoiding cycles).
+            let keys: Vec<String> = redir.keys().cloned().collect();
+            for k in keys {
+                let mut cur = redir[&k].clone();
+                let mut steps = 0;
+                while let Some(nxt) = redir.get(&cur) {
+                    if nxt == &k || steps > 16 {
+                        break;
+                    }
+                    cur = nxt.clone();
+                    steps += 1;
+                }
+                redir.insert(k, cur);
+            }
+            let mut rebuilt: Vec<String> = Vec::with_capacity(body.len());
+            for (bl, ins) in blocks {
+                if redir.contains_key(&bl) {
+                    changed = true;
+                    continue;
+                }
+                if bl != "%0" {
+                    rebuilt.push(format!("{}:", &bl[1..]));
+                }
+                for mut ln in ins {
+                    if ln.contains("label %") {
+                        for (from, to) in &redir {
+                            let pat = format!("label {from}");
+                            if ln.contains(&pat) {
+                                let re_pat = Regex::new(&format!(r"label {}\b", regex::escape(from))).unwrap();
+                                ln = re_pat.replace_all(&ln, format!("label {to}").as_str()).into_owned();
+                            }
+                        }
+                    }
+                    rebuilt.push(ln);
+                }
+            }
+            body = rebuilt;
+        }
+
+        // 4. Collapse `br i1 %cond, label %T, label %T` -> `br label %T` when T has no phi nodes.
+        for ln in &mut body {
+            if let Some(c) = br_same_re.captures(ln) {
+                if &c[2] == &c[3] && !blocks_with_phi.contains(&c[2]) {
+                    *ln = format!("{}br label {}", &c[1], &c[2]);
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len() - (e - s) + body.len());
+    out.extend_from_slice(&lines[..=s]);
+    out.extend(body);
+    out.extend_from_slice(&lines[e..]);
+    drop_unused_decls(out)
+}
+
+/// True when an index-only (VS-mode) 128-thread mesh shader has at most 64 primitives and only threads
+/// 0..63 can ever emit indices, allowing NumThreads=(64,1,1) (a single Wave64 per group on Polaris/GCN).
+fn can_shrink_index_cs_to_64(ms_ll: &str, tdims: &[i64], max_prims: i64) -> bool {
+    if tdims != [128, 1, 1] || max_prims <= 0 || max_prims > 64 {
+        return false;
+    }
+    let mut tids: HashSet<&str> = HashSet::new();
+    for c in re!(r"(%[\w.]+) = call i32 @dx\.op\.threadIdInGroup\.i32\(i32 95, i32 0\)").captures_iter(ms_ll) {
+        tids.insert(c.get(1).unwrap().as_str());
+    }
+    for c in re!(r"(%[\w.]+) = call i32 @dx\.op\.flattenedThreadIdInGroup\.i32\(i32 96\)").captures_iter(ms_ll) {
+        tids.insert(c.get(1).unwrap().as_str());
+    }
+    let mut any_emit = false;
+    for c in re!(r"@dx\.op\.emitIndices\(i32 169, i32 (%[\w.]+|\d+),").captures_iter(ms_ll) {
+        any_emit = true;
+        let p = c.get(1).unwrap().as_str();
+        let ok = tids.contains(p) || p.parse::<i64>().is_ok_and(|v| (0..64).contains(&v));
+        if !ok {
+            return false;
+        }
+    }
+    any_emit
 }
 
 fn ensure_decl(m: &mut Module, name: &str, decl: String) {
@@ -454,15 +673,21 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
         }
     }
     let Some(ms_state) = ms_state else { bail!("no mesh shader state") };
-    // Compute: shader flags (+ raw/structured buffers for the scratch UAV), numthreads from the MS state.
-    let mut new_props = vec!["i32 0".to_string(), format!("i64 {}", flags | 0x10), "i32 4".into(), ms_state[0].clone()];
-    new_props.extend(other_props);
     let (max_verts, max_prims) = (int_val(&ms_state[1]), int_val(&ms_state[2]));
     if int_val(&ms_state[3]) != 2 {
         bail!("only triangle topology supported");
     }
     let tdims: Vec<i64> = m.items_of(&ms_state[0]).iter().map(|x| int_val(x)).collect();
-    let nthreads = tdims[0] * tdims[1] * tdims[2];
+    let shrink64 = index_only && can_shrink_index_cs_to_64(ms_ll, &tdims, max_prims);
+    let nt_md = if shrink64 {
+        format!("!{}", m.add_md("!{i32 64, i32 1, i32 1}"))
+    } else {
+        ms_state[0].clone()
+    };
+    // Compute: shader flags (+ raw/structured buffers for the scratch UAV), numthreads from the MS state (or 64 in index-only mode).
+    let mut new_props = vec!["i32 0".to_string(), format!("i64 {}", flags | 0x10), "i32 4".into(), nt_md];
+    new_props.extend(other_props);
+    let nthreads = if shrink64 { 64 } else { tdims[0] * tdims[1] * tdims[2] };
     let idx_bytes = max_prims * 12;
     let vtx_bytes = max_verts * vertex_bytes;
     let mut max_groups = SCRATCH_CAP / (idx_bytes + vtx_bytes);
@@ -479,7 +704,9 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
     m.set_md(sm_id, &format!("!{{!\"cs\", i32 {smaj}, i32 {smin}}}"))?;
     let props_id = m.add_md(&format!("!{{{}}}", new_props.join(", ")));
 
+    ensure_type(&mut m, "%dx.types.Handle", "{ i8* }");
     ensure_type(&mut m, "%struct.RWByteAddressBuffer", "{ i32 }");
+    ensure_type(&mut m, "%dx.types.Handle", "{ i8* }");
     ensure_type(&mut m, "%struct.ByteAddressBuffer", "{ i32 }");
     ensure_type(&mut m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
 
@@ -820,7 +1047,7 @@ pub fn convert_ms(ms_ll: &str, ps_inputs: Option<&[SigElem]>, index_only: bool) 
             }
         }
     }
-    m.lines = drop_unused_decls(out);
+    m.lines = if index_only { dce_entry_fn(out, &define) } else { drop_unused_decls(out) };
     let meta = Meta { max_verts, max_prims, vertex_bytes, max_groups, idx_region, layout };
     Ok((m.text(), meta, outputs))
 }
@@ -905,6 +1132,7 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let inputs = m.add_md(&format!("!{{!{vid}}}"));
     let sig_id = m.add_md(&format!("!{{!{inputs}, {}, null}}", sig[1]));
 
+    ensure_type(&mut m, "%dx.types.Handle", "{ i8* }");
     ensure_type(&mut m, "%struct.ByteAddressBuffer", "{ i32 }");
     ensure_type(&mut m, "%dx.types.ResRet.i32", "{ i32, i32, i32, i32, i32 }");
     ensure_type(&mut m, "%dx.types.ResBind", "{ i32, i32, i32, i8 }");
@@ -935,6 +1163,7 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let readnone = attr_group(&mut m, "nounwind readnone");
     let readonly = attr_group(&mut m, "nounwind readonly");
     ensure_decl(&mut m, "dx.op.loadInput.i32", format!("declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #{readnone}"));
+    ensure_decl(&mut m, "dx.op.unaryBits.i32", format!("declare i32 @dx.op.unaryBits.i32(i32, i32) #{readnone}"));
     ensure_decl(&mut m, "dx.op.rawBufferLoad.i32",
                 format!("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) #{readonly}"));
     ensure_decl(&mut m, "dx.op.createHandleFromBinding",
@@ -961,15 +1190,21 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
     let call_tid = Regex::new(&format!(r"^\s*(%[\w.]+) = call i32 {THREAD_ID_OPS}\(i32 (\d+)(?:, i32 (\d+))?\)$")).unwrap();
     let left = Regex::new(&format!(r"@dx\.op\.(setMeshOutputCounts|emitIndices|storeVertexOutput)|{THREAD_ID_OPS}")).unwrap();
     let define = format!("define void @{}()", entry_fn_name(&eitems));
+    let pow2_verts = max_verts > 0 && (max_verts & (max_verts - 1)) == 0;
     let (mut out, mut in_main) = (Vec::new(), false);
     for ln in &m.lines {
         if ln.starts_with(&define) {
             in_main = true;
             out.push(ln.clone());
+            out.push("  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)".to_string());
+            if pow2_verts {
+                out.push(format!("  %emu.g = lshr i32 %emu.vid, {}", max_verts.trailing_zeros()));
+                out.push(format!("  %emu.t = and i32 %emu.vid, {}", max_verts - 1));
+            } else {
+                out.push(format!("  %emu.g = udiv i32 %emu.vid, {max_verts}"));
+                out.push(format!("  %emu.t = urem i32 %emu.vid, {max_verts}"));
+            }
             out.extend([
-                "  %emu.vid = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)".to_string(),
-                format!("  %emu.g = udiv i32 %emu.vid, {max_verts}"),
-                format!("  %emu.t = urem i32 %emu.vid, {max_verts}"),
                 format!("  %emu.ha = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind \
                          {{ i32 1, i32 1, i32 {EMU_SPACE}, i8 0 }}, i32 1, i1 false)"),
                 "  %emu.args = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %emu.ha, \
@@ -978,10 +1213,37 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
                  i32 0, i32 undef, i8 3, i32 4)".into(),
                 "  %emu.dimx = extractvalue %dx.types.ResRet.i32 %emu.d, 0".into(),
                 "  %emu.dimy = extractvalue %dx.types.ResRet.i32 %emu.d, 1".into(),
-                "  %emu.cx = urem i32 %emu.g, %emu.dimx".into(),
-                "  %emu.q = udiv i32 %emu.g, %emu.dimx".into(),
-                "  %emu.cy = urem i32 %emu.q, %emu.dimy".into(),
-                "  %emu.cz = udiv i32 %emu.q, %emu.dimy".into(),
+                // Fast path avoiding 32-bit integer udiv/urem on GPUs without a hardware integer divider (e.g. GCN/Polaris):
+                // covers 1D {N, 1, 1} dispatches (g < dimx) and power-of-two 2D {64, rows, 1} dispatches ((dimx & (dimx - 1)) == 0).
+                "  %emu.xm1 = add i32 %emu.dimx, -1".into(),
+                "  %emu.xp2 = and i32 %emu.dimx, %emu.xm1".into(),
+                "  %emu.isp2 = icmp eq i32 %emu.xp2, 0".into(),
+                "  %emu.ltx = icmp ult i32 %emu.g, %emu.dimx".into(),
+                "  %emu.fastx = or i1 %emu.ltx, %emu.isp2".into(),
+                "  br i1 %emu.fastx, label %emu.fx, label %emu.sx".into(),
+                "emu.fx:".into(),
+                "  %emu.sh = call i32 @dx.op.unaryBits.i32(i32 32, i32 %emu.dimx)".into(),
+                "  %emu.p2cx = and i32 %emu.g, %emu.xm1".into(),
+                "  %emu.p2q = lshr i32 %emu.g, %emu.sh".into(),
+                "  %emu.fcx = select i1 %emu.ltx, i32 %emu.g, i32 %emu.p2cx".into(),
+                "  %emu.fq = select i1 %emu.ltx, i32 0, i32 %emu.p2q".into(),
+                "  br label %emu.xjoin".into(),
+                "emu.sx:".into(),
+                "  %emu.scx = urem i32 %emu.g, %emu.dimx".into(),
+                "  %emu.sq = udiv i32 %emu.g, %emu.dimx".into(),
+                "  br label %emu.xjoin".into(),
+                "emu.xjoin:".into(),
+                "  %emu.cx = phi i32 [ %emu.fcx, %emu.fx ], [ %emu.scx, %emu.sx ]".into(),
+                "  %emu.q = phi i32 [ %emu.fq, %emu.fx ], [ %emu.sq, %emu.sx ]".into(),
+                "  %emu.lty = icmp ult i32 %emu.q, %emu.dimy".into(),
+                "  br i1 %emu.lty, label %emu.vscont, label %emu.sy".into(),
+                "emu.sy:".into(),
+                "  %emu.scy = urem i32 %emu.q, %emu.dimy".into(),
+                "  %emu.scz = udiv i32 %emu.q, %emu.dimy".into(),
+                "  br label %emu.vscont".into(),
+                "emu.vscont:".into(),
+                "  %emu.cy = phi i32 [ %emu.q, %emu.xjoin ], [ %emu.scy, %emu.sy ]".into(),
+                "  %emu.cz = phi i32 [ 0, %emu.xjoin ], [ %emu.scz, %emu.sy ]".into(),
             ]);
             out.extend(offset_lines.iter().cloned());
             out.extend([
@@ -1000,6 +1262,11 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
         if !in_main {
             out.push(ln.clone());
             continue;
+        }
+        let mut ln = ln.clone();
+        if ln.contains(" = phi ") {
+            // The original entry block (implicitly %0) is now %emu.vscont.
+            ln = re!(r"(\[ [^\[\]]+, )%0 \]").replace_all(&ln, "${1}%emu.vscont ]").into_owned();
         }
         let code = if ln.contains("@dx.op.") { ln.split(';').next().unwrap().trim_end().to_string() } else { ln.clone() };
         if let Some(c) = call_tid.captures(&code) {
@@ -1028,7 +1295,7 @@ pub fn convert_ms_to_vs(ms_ll: &str) -> R<String> {
         }
         out.push(ln.clone());
     }
-    m.lines = drop_unused_decls(out);
+    m.lines = dce_entry_fn(out, &define);
     Ok(m.text())
 }
 

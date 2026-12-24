@@ -8,7 +8,7 @@ Jogue **FINAL FANTASY VII REBIRTH (PC)** em placas de vídeo DirectX 12 **sem su
 
 A versão de PC exige DirectX 12 Ultimate porque renderiza sua geometria usando *mesh shaders*, impedindo o jogo de abrir em GPUs mais antigas. Este patch é uma `d3d12.dll` *drop-in* colocada na pasta do jogo: ela informa suporte a *mesh shaders* ao jogo e traduz cada chamada de desenho em *compute shaders* + *vertex shaders* compatíveis com placas antigas. **Nenhum arquivo original do jogo é modificado.**
 
-> **Status: v0.3.1-beta-rx580.2.**  
+> **Status: v0.3.1-beta-rx580.3.**  
 > Testado na **AMD Radeon RX 580** (Polaris / GCN, Feature Level `12_0`, Wave64 fixo, sem matemática nativa de 16-bit).  
 > O projeto original também foi testado em NVIDIA TITAN V (Volta) e NVIDIA Quadro P1000 (Pascal). Outras GPUs AMD Polaris/GCN (RX 470, RX 480, RX 570, RX 590) e placas Feature Level `12_0`/`12_1` que atendam aos requisitos abaixo também devem funcionar.
 
@@ -20,8 +20,8 @@ O mod original (`v0.3.1-beta`) foi feito para GPUs com **Feature Level `12_1`** 
 
 1. **Fallback para DirectX 12 Feature Level `12_0` + spoofing de `12_1` e `12_2`** (`proxy/proxy.cpp`): quando o driver recusa `12_2` e `12_1`, o proxy cria o dispositivo em `12_0` e informa ao jogo suporte a `12_2`/`12_1` e `MeshShaderTier 1`.
 2. **Precache e reparo automático de todos os 64 shaders `WaveSize(32)` → `WaveSize(64)`** (`conv/` + `converter/wavefix.cpp`): `meshemu-conv.exe precache --wave64` reescreve antecipadamente todos os **64** shaders SM 6.6 do `.pak` que declaram `[WaveSize(32)]` (após verificar que não usam nenhuma das 34 instruções sensíveis à largura de wave/quad/derivadas), eliminando congelamentos de ~12 s durante cutscenes e novas áreas. `wavefix.exe` permanece como fallback sob demanda sem criar dispositivo D3D12 secundário.
-3. **Cache em RAM + integração com `ID3D12PipelineLibrary`:** shaders reparados (`wave64` e `lower16`) são carregados em RAM na inicialização e substituídos proativamente antes de chamar o driver e a `PipelineLibrary` da UE4, zerando I/O de disco ao criar PSOs.
-4. **Estabilidade D3D12 aprimorada (técnicas adaptadas de `FF7RebirthLegacyGPUCompat`, MIT):** retorno explícito do buffer `scratch` para `COMMON` no `Close()` das command lists, invalidação segura em `SetDescriptorHeaps`, retenção de bindings de compute entre chamadas consecutivas, PSO *skip-token* seguro para shaders não suportados (como os 7 `ReflectionEnvironmentCS` 16-bit) e descarte seguro de comandos VRS quando `VRS tier == 0`.
+3. **Cache em RAM + `pso_cache.bin` (`ID3D12PipelineLibrary1`) + deduplicação de CS:** shaders reparados (`wave64` e `lower16`) ficam em RAM e os PSOs emulados compilados pelo driver (`cs`, `gfx` e `null`) são persistidos em `meshemu\pso_cache.bin` (`51 ms -> 0,086 ms` na recarga) e deduplicados por `(computeRs, ms)`.
+4. **Otimizações GCN4 / Wave64 e hot path *lock-free*:** `NumThreads=(64,1,1)` nos 296 mesh shaders `(128, 64)` de mundo aberto (-50% waves de compute), *fast-path* sem divisão inteira 32-bit (`udiv`/`urem`) no Vertex Shader, DCE de código morto nos `.dxil`, zero locks/alocações no caminho de draw e retenção *lazy* de estado gráfico/compute (+ técnicas de estabilidade D3D12 adaptadas de `FF7RebirthLegacyGPUCompat`, MIT).
 
 ---
 
@@ -36,7 +36,7 @@ O mod original (`v0.3.1-beta`) foi feito para GPUs com **Feature Level `12_1`** 
 
 ## Como instalar (arrastar e soltar)
 
-1. Baixe `FF7R-Mesh-Shaderless-patch-0.3.1-beta-rx580.2.zip` na aba [Releases](../../releases) e feche o jogo.
+1. Baixe `FF7R-Mesh-Shaderless-patch-0.3.1-beta-rx580.3.zip` na aba [Releases](../../releases) e feche o jogo.
 2. Abra a pasta raiz do **FINAL FANTASY VII REBIRTH** (a pasta que contém `End`, `Engine` e `ff7rebirth.exe`).
    - Na Steam: clique com o botão direito no jogo → **Gerenciar** → **Explorar arquivos locais**.
 3. Abra o `.zip` e arraste a pasta **`End`** diretamente para a pasta raiz do jogo. Permita que o Windows mescle as pastas e substitua os arquivos se perguntar.
@@ -62,7 +62,7 @@ Feche o jogo e apague:
 - **Instale o jogo em um SSD (preferencialmente NVMe):** o FF7 Rebirth usa **DirectStorage** para streaming intenso de `.ucas` e vídeos `.emov` em cutscenes. Em HDs mecânicos a cena pode pausar por segundos esperando leitura de disco enquanto o FPS e o som continuam ativos.
 - **Trave o limite de FPS em 60 (ou 30/40):** evite deixar a taxa de quadros ilimitada (`FrameRateLimit=0`), pois FPS destravado causa pausas e dessincronia em cutscenes na Unreal Engine 4.
 - **Resolução:** na RX 580, comece em **720p (`1280×720`)** ou **1080p com escala de resolução reduzida** — diminuir a resolução é o que mais alivia a GPU.
-- **Qualidade gráfica:** deixe **Sombras no Baixo** (`sg.ShadowQuality=0`) e **Texturas / Malhas** no Baixo ou Médio (especialmente em modelos de 4 GB de VRAM, já que o jogo quase lota os 4 GB sozinho).
+- **Qualidade gráfica (fundamental para estabilizar o `ms`):** deixe **Sombras** e **Folhagem** no Baixo (`sg.ShadowQuality=0`, `sg.FoliageQuality=0`) e **Distância de Visão / Malhas Estáticas / Efeitos / Pós-processamento / Sombreamento** no Médio-Baixo (`=1` em `GameUserSettings.ini`). Opções em `=3` (Alto/Ultra) multiplicam os grupos de meshlets LOD0 em áreas abertas e causam grandes oscilações de `ms` ao girar a câmera.
 - **Use TAAU em vez de FSR em escala 100%:** em resolução nativa, o TAAU costuma ser 8–9% mais leve que o FSR.
 - **Mantenha a GPU refrigerada:** a emulação de *mesh shaders* usa bastante computação e pode causar *thermal throttling* se a curva de ventoinha estiver muito baixa.
 

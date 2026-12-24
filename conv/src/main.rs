@@ -277,8 +277,15 @@ fn precache_main(game: &Path, out: &Path, want_lower16: bool, want_wave64: bool,
     }
     if !old.is_empty() && !old.starts_with(&abi_prefix) {
         // A different ABI / converter version: its outputs may differ, so start over.
+        // Keep lower16/ and wave64/ when upgrading within abi10, since their outputs are unchanged.
+        let keep_repairs = old.contains(" abi10 ");
         let mut removed = 0;
-        for dir in [out.to_path_buf(), out.join("lower16"), out.join("wave64")] {
+        let dirs: Vec<PathBuf> = if keep_repairs {
+            vec![out.to_path_buf()]
+        } else {
+            vec![out.to_path_buf(), out.join("lower16"), out.join("wave64")]
+        };
+        for dir in dirs {
             for e in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
                 if e.path().is_file() && fs::remove_file(e.path()).is_ok() {
                     removed += 1;
